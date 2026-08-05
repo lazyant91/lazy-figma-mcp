@@ -1,16 +1,14 @@
-# Use the Bun image as the base image
-FROM oven/bun:latest
+FROM oven/bun:1.3.14
 
-# Set the working directory in the container
 WORKDIR /app
 
-# Copy the current directory contents into the container at /app
-COPY package*.json ./
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
 
-RUN bun install
+COPY tsconfig.json tsup.config.ts ./
+COPY src ./src
+RUN bun run build
 
-# Expose the port on which the API will listen
-EXPOSE 3055
+USER bun
 
-# Run the server when the container launches
-CMD ["bun", "src/talk_to_figma_mcp/server.ts"]
+CMD ["bun", "run", "dist/server.js"]

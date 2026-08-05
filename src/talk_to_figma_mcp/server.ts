@@ -4,8 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import WebSocket from "ws";
-import { v4 as uuidv4 } from "uuid";
-import { readFile } from "fs/promises";
+import { randomUUID } from "node:crypto";
 import {
   assertExclusivePageScope,
   documentInfoShape,
@@ -13,6 +12,16 @@ import {
   pageIdShape,
   pageScopeShape,
 } from "./page-contract.js";
+import {
+  channelShape,
+  MCP_WEBSOCKET_MAX_PAYLOAD_BYTES,
+  summarizeMcpMessage,
+} from "./security-contract.js";
+import {
+  decodeAndValidateImageBase64,
+  fetchRemoteImage,
+  readLocalImageFile,
+} from "./image-security.js";
 
 // Define TypeScript interfaces for Figma responses
 interface FigmaResponse {
@@ -60,13 +69,17 @@ interface setInstanceOverridesResult {
   }>;
 }
 
-// Custom logging functions that write to stderr instead of stdout to avoid being captured
+// Keep stdout reserved for MCP protocol messages and gate debug logs explicitly.
+const debugLoggingEnabled = process.env.FIGMA_MCP_DEBUG === "1";
 const logger = {
   info: (message: string) => process.stderr.write(`[INFO] ${message}\n`),
-  debug: (message: string) => process.stderr.write(`[DEBUG] ${message}\n`),
+  debug: (message: string) => {
+    if (debugLoggingEnabled) {
+      process.stderr.write(`[DEBUG] ${message}\n`);
+    }
+  },
   warn: (message: string) => process.stderr.write(`[WARN] ${message}\n`),
   error: (message: string) => process.stderr.write(`[ERROR] ${message}\n`),
-  log: (message: string) => process.stderr.write(`[LOG] ${message}\n`)
 };
 
 // WebSocket connection and request tracking
@@ -3003,7 +3016,11 @@ function connectToFigma(port: number = 3055) {
 
   const wsUrl = serverUrl === 'localhost' ? `${WS_URL}:${port}` : WS_URL;
   logger.info(`Connecting to Figma socket server at ${wsUrl}...`);
-  ws = new WebSocket(wsUrl);
+  ws = new WebSocket(wsUrl, {
+    maxPayload: MCP_WEBSOCKET_MAX_PAYLOAD_BYTES,
+    perMessageDeflate: false,
+    handshakeTimeout: 10000,
+  });
 
   ws.on('open', () => {
     logger.info('Connected to Figma socket server');
@@ -3021,74 +3038,65 @@ function connectToFigma(port: number = 3055) {
         [key: string]: any; // Allow any other properties
       }
 
-      const json = JSON.parse(data) as ProgressMessage;
+      const json = JSON.parse(data.toString()) as ProgressMessage;
+      logger.debug(`Received relay message ${summarizeMcpMessage(json)}`);
 
       // Handle progress updates
-      if (json.type === 'progress_update') {
-        const progressData = json.message.data as CommandProgressUpdate;
-        const requestId = json.id || '';
+      if (json.type === "progress_update") {
+        const progressData = json.message?.data as CommandProgressUpdate;
+        const requestId = json.id || "";
 
-        if (requestId && pendingRequests.has(requestId)) {
+        if (requestId && pendingRequests.has(requestId) && progressData) {
           const request = pendingRequests.get(requestId)!;
-
-          // Update last activity timestamp
           request.lastActivity = Date.now();
-
-          // Reset the timeout to prevent timeouts during long-running operations
           clearTimeout(request.timeout);
-
-          // Create a new timeout
           request.timeout = setTimeout(() => {
             if (pendingRequests.has(requestId)) {
-              logger.error(`Request ${requestId} timed out after extended period of inactivity`);
+              logger.error(
+                `Request ${requestId} timed out after extended inactivity`
+              );
               pendingRequests.delete(requestId);
-              request.reject(new Error('Request to Figma timed out'));
+              request.reject(new Error("Request to Figma timed out"));
             }
-          }, 60000); // 60 second timeout for inactivity
+          }, 60000);
 
-          // Log progress
-          logger.info(`Progress update for ${progressData.commandType}: ${progressData.progress}% - ${progressData.message}`);
-
-          // For completed updates, we could resolve the request early if desired
-          if (progressData.status === 'completed' && progressData.progress === 100) {
-            // Optionally resolve early with partial data
-            // request.resolve(progressData.payload);
-            // pendingRequests.delete(requestId);
-
-            // Instead, just log the completion, wait for final result from Figma
-            logger.info(`Operation ${progressData.commandType} completed, waiting for final result`);
+          logger.info(
+            `Progress ${progressData.commandType}: ${progressData.progress}%`
+          );
+          if (
+            progressData.status === "completed" &&
+            progressData.progress === 100
+          ) {
+            logger.info(
+              `Operation ${progressData.commandType} completed; awaiting final response`
+            );
           }
         }
         return;
       }
 
-      // Handle regular responses
       const myResponse = json.message;
-      logger.debug(`Received message: ${JSON.stringify(myResponse)}`);
-      logger.log('myResponse' + JSON.stringify(myResponse));
-
-      // Handle response to a request
       if (
-        myResponse.id &&
-        pendingRequests.has(myResponse.id) &&
-        myResponse.result
+        myResponse &&
+        typeof myResponse === "object" &&
+        typeof myResponse.id === "string" &&
+        pendingRequests.has(myResponse.id)
       ) {
         const request = pendingRequests.get(myResponse.id)!;
         clearTimeout(request.timeout);
 
-        if (myResponse.error) {
-          logger.error(`Error from Figma: ${myResponse.error}`);
-          request.reject(new Error(myResponse.error));
+        if ("error" in myResponse && myResponse.error) {
+          logger.error(`Figma command ${myResponse.id} returned an error`);
+          request.reject(new Error(String(myResponse.error)));
+        } else if ("result" in myResponse) {
+          request.resolve(myResponse.result);
         } else {
-          if (myResponse.result) {
-            request.resolve(myResponse.result);
-          }
+          request.reject(new Error("Malformed response from Figma relay"));
         }
 
         pendingRequests.delete(myResponse.id);
       } else {
-        // Handle broadcast messages or events
-        logger.info(`Received broadcast message: ${JSON.stringify(myResponse)}`);
+        logger.debug(`Ignored relay message ${summarizeMcpMessage(json)}`);
       }
     } catch (error) {
       logger.error(`Error parsing message: ${error instanceof Error ? error.message : String(error)}`);
@@ -3125,7 +3133,7 @@ async function joinChannel(channelName: string): Promise<void> {
   try {
     await sendCommandToFigma("join", { channel: channelName });
     currentChannel = channelName;
-    logger.info(`Joined channel: ${channelName}`);
+    logger.info("Joined Figma relay channel");
   } catch (error) {
     logger.error(`Failed to join channel: ${error instanceof Error ? error.message : String(error)}`);
     throw error;
@@ -3153,7 +3161,7 @@ function sendCommandToFigma(
       return;
     }
 
-    const id = uuidv4();
+    const id = randomUUID();
     const request = {
       id,
       type: command === "join" ? "join" : "message",
@@ -3187,9 +3195,9 @@ function sendCommandToFigma(
       lastActivity: Date.now()
     });
 
-    // Send the request
+    // Send the request without serializing tool payloads into logs.
     logger.info(`Sending command to Figma: ${command}`);
-    logger.debug(`Request details: ${JSON.stringify(request)}`);
+    logger.debug(`Request id=${id} command=${command}`);
     ws.send(JSON.stringify(request));
   });
 }
@@ -3197,26 +3205,26 @@ function sendCommandToFigma(
 // Set Image Fill Tool
 server.tool(
   "set_image_fill",
-  "Fill a node in Figma with an image from a local file path, a URL, or base64 data (replaces the node's existing fills)",
+  "Fill a node with a validated PNG, JPEG, GIF, or WebP image up to 9MB. Remote URLs must resolve only to public HTTP(S) addresses.",
   {
     nodeId: z.string().describe("The ID of the node to fill"),
     imagePath: z
       .string()
       .optional()
       .describe(
-        "Absolute path to a local image file, read by the MCP server (preferred: keeps image bytes out of the model context)"
+        "Absolute path to a local PNG, JPEG, GIF, or WebP image up to 9MB"
       ),
     imageUrl: z
       .string()
       .optional()
       .describe(
-        "Image URL, fetched by the MCP server (the Figma plugin cannot fetch arbitrary domains itself)"
+        "Public HTTP(S) URL for a PNG, JPEG, GIF, or WebP image up to 9MB; local and private network targets are rejected"
       ),
     imageBase64: z
       .string()
       .optional()
       .describe(
-        "Base64-encoded image data, with or without a data: URI prefix (only when the image exists nowhere else)"
+        "Base64-encoded PNG, JPEG, GIF, or WebP data up to 9MB, with or without a data URI prefix"
       ),
     scaleMode: z
       .enum(["FILL", "FIT", "CROP", "TILE"])
@@ -3232,29 +3240,18 @@ server.tool(
         throw new Error("Provide exactly one of imagePath, imageUrl or imageBase64");
       }
 
-      let base64Data: string;
+      let imageBytes: Uint8Array;
       if (imagePath) {
-        base64Data = (await readFile(imagePath)).toString("base64");
+        imageBytes = await readLocalImageFile(imagePath);
       } else if (imageUrl) {
-        const response = await fetch(imageUrl);
-        if (!response.ok) {
-          throw new Error(`Failed to fetch image URL (HTTP ${response.status})`);
-        }
-        base64Data = Buffer.from(await response.arrayBuffer()).toString("base64");
+        imageBytes = await fetchRemoteImage(imageUrl);
       } else {
-        base64Data = imageBase64.replace(/^data:[^;,]+;base64,/, "");
-      }
-
-      // Keep well under the websocket relay's default 16MB frame limit
-      if (base64Data.length > 12 * 1024 * 1024) {
-        throw new Error(
-          "Image is too large to send over the relay (~9MB binary max); downscale it first"
-        );
+        imageBytes = decodeAndValidateImageBase64(imageBase64);
       }
 
       const result = await sendCommandToFigma("set_image_fill", {
         nodeId,
-        imageBase64: base64Data,
+        imageBase64: Buffer.from(imageBytes).toString("base64"),
         scaleMode: scaleMode || "FILL",
       });
       const typedResult = result as {
@@ -3427,9 +3424,7 @@ server.tool(
 server.tool(
   "join_channel",
   "Join a specific channel to communicate with Figma",
-  {
-    channel: z.string().describe("The name of the channel to join").default(""),
-  },
+  channelShape,
   async ({ channel }: any) => {
     try {
       if (!channel) {

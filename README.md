@@ -48,20 +48,32 @@ Propagate component instance overrides from a source instance to multiple target
 
 ## Manual Setup and Installation
 
-### MCP Server: Integration with Cursor
+### MCP Server: Local Build
 
-Add the server to your Cursor MCP configuration in `~/.cursor/mcp.json`:
+Install exactly the versions recorded in `bun.lock`, then build the checked-out source:
+
+```bash
+bun install --frozen-lockfile
+bun run build
+```
+
+Configure the MCP client to run the generated local server. Use absolute paths in desktop clients:
 
 ```json
 {
   "mcpServers": {
     "TalkToFigma": {
-      "command": "bunx",
-      "args": ["cursor-talk-to-figma-mcp@latest"]
+      "command": "/absolute/path/to/bun",
+      "args": [
+        "run",
+        "/absolute/path/to/repo/dist/server.js"
+      ]
     }
   }
 }
 ```
+
+Using a local absolute path avoids silently replacing the reviewed code with a future `@latest` package.
 
 ### WebSocket Server
 
@@ -80,20 +92,23 @@ bun socket
 
 ## Windows + WSL Guide
 
-1. Install bun via powershell
+1. Install Bun in the environment that runs the relay.
 
 ```bash
 powershell -c "irm bun.sh/install.ps1|iex"
 ```
 
-2. Uncomment the hostname `0.0.0.0` in `src/socket.ts`
+2. The relay binds to `127.0.0.1` by default. Only when WSL or another host must connect, opt in explicitly:
 
-```typescript
-// uncomment this to allow connections in windows wsl
-hostname: "0.0.0.0",
+```powershell
+$env:FIGMA_MCP_HOST = "0.0.0.0"
+$env:FIGMA_MCP_ALLOW_REMOTE = "1"
+bun socket
 ```
 
-3. Start the websocket
+Remote binding has no TLS and uses the random channel name as the shared secret. Restrict port `3055` with the host firewall and do not expose it to an untrusted network.
+
+3. For local Windows-only use, keep the secure default:
 
 ```bash
 bun socket
@@ -134,17 +149,40 @@ The first three operations do not change the visible Figma page. `set_focus` cha
 
 ## Local Development Setup
 
-To develop, update your mcp config to direct to your local directory.
+Build after source changes and point the MCP client at the generated entry point:
+
+```bash
+bun run build
+```
 
 ```json
 {
   "mcpServers": {
     "TalkToFigma": {
-      "command": "bun",
-      "args": ["/path-to-repo/src/talk_to_figma_mcp/server.ts"]
+      "command": "/absolute/path/to/bun",
+      "args": [
+        "run",
+        "/absolute/path/to/repo/dist/server.js"
+      ]
     }
   }
 }
+```
+
+Restart the MCP entry after every rebuild so the client does not keep running an older process.
+
+## Security Notes
+
+- `bun socket` binds to `127.0.0.1:3055` by default. Remote binding requires both `FIGMA_MCP_HOST` and `FIGMA_MCP_ALLOW_REMOTE=1`.
+- The plugin creates a 16-character cryptographically random channel. Treat the channel as a shared secret and do not paste it into public logs or issue reports.
+- The relay accepts at most two peers per channel, limits active connections and channels, rate-limits messages, and rejects oversized or malformed WebSocket envelopes.
+- The plugin does not send analytics, channel names, design text, annotations, or override payloads to external services.
+- `set_image_fill` validates file size and image signatures. Remote image URLs are blocked when they resolve to local, private, link-local, multicast, or reserved addresses.
+- Set `FIGMA_MCP_DEBUG=1` only for local troubleshooting. Debug logging still avoids serializing tool payloads.
+- Run the complete local security gate before publishing or merging:
+
+```bash
+bun run security:check
 ```
 
 ## MCP Tools
@@ -202,7 +240,7 @@ The MCP server provides the following tools for interacting with Figma:
 - `set_fill_color` - Set the fill color of a node (RGBA)
 - `set_stroke_color` - Set the stroke color and weight of a node
 - `set_corner_radius` - Set the corner radius of a node with optional per-corner control
-- `set_image_fill` - Fill a node with an image from a local file path, URL, or base64 data (FILL, FIT, CROP, or TILE)
+- `set_image_fill` - Fill a node with a validated PNG, JPEG, GIF, or WebP image up to 9MB. Local paths must be absolute; remote URLs must resolve only to public HTTP(S) addresses.
 
 ### Layout & Organization
 

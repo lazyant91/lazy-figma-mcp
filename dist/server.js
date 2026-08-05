@@ -3,19 +3,259 @@
 // src/talk_to_figma_mcp/server.ts
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z } from "zod";
+import { z as z3 } from "zod";
 import WebSocket from "ws";
-import { v4 as uuidv4 } from "uuid";
+import { randomUUID } from "crypto";
+
+// src/talk_to_figma_mcp/page-contract.ts
+import { z } from "zod";
+var pageIdField = z.string().min(1).describe("Figma page ID from get_document_info");
+var pageIdsField = z.array(pageIdField).min(1).optional().describe("Specific Figma page IDs to scan");
+var documentInfoShape = {
+  refresh: z.boolean().optional().describe("Rebuild the page metadata index before returning it")
+};
+var pageIdShape = {
+  pageId: pageIdField
+};
+var pageScopeShape = {
+  pageId: pageIdField.optional().describe("Scan only this Figma page"),
+  pageIds: pageIdsField
+};
+function assertExclusivePageScope(input) {
+  if (input.pageId && Array.isArray(input.pageIds)) {
+    throw new Error("pageId and pageIds cannot be used together");
+  }
+}
+
+// src/talk_to_figma_mcp/security-contract.ts
+import { z as z2 } from "zod";
+
+// src/talk_to_figma_mcp/channel-security.ts
+var MAX_TRANSPORT_PAYLOAD_BYTES = 14 * 1024 * 1024;
+var CHANNEL_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+function isValidChannelName(value) {
+  return typeof value === "string" && CHANNEL_PATTERN.test(value);
+}
+function maskChannel(channel) {
+  if (channel.length <= 6) return "***";
+  return `${channel.slice(0, 4)}\u2026${channel.slice(-2)}`;
+}
+
+// src/talk_to_figma_mcp/security-contract.ts
+var MCP_WEBSOCKET_MAX_PAYLOAD_BYTES = MAX_TRANSPORT_PAYLOAD_BYTES;
+var channelField = z2.string().refine(isValidChannelName, {
+  message: "Channel must be 8-64 characters using letters, numbers, _ or -."
+});
+var channelShape = {
+  channel: channelField
+};
+function asRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+function summarizeMcpMessage(value) {
+  const envelope = asRecord(value);
+  if (!envelope) return "type=unknown";
+  const message = asRecord(envelope.message);
+  const type = typeof envelope.type === "string" ? envelope.type : "unknown";
+  const channel = typeof envelope.channel === "string" ? maskChannel(envelope.channel) : void 0;
+  const id = message && typeof message.id === "string" ? message.id : typeof envelope.id === "string" ? envelope.id : void 0;
+  const command = message && typeof message.command === "string" ? message.command : void 0;
+  const kind = message ? "error" in message ? "error" : "result" in message ? "result" : command ? "command" : "message" : "system";
+  return [
+    `type=${type}`,
+    channel ? `channel=${channel}` : null,
+    id ? `id=${id}` : null,
+    command ? `command=${command}` : null,
+    `kind=${kind}`
+  ].filter(Boolean).join(" ");
+}
+
+// src/talk_to_figma_mcp/image-security.ts
+import { lookup } from "dns/promises";
+import { stat, readFile } from "fs/promises";
+import { isIP } from "net";
+import { isAbsolute } from "path";
+var MAX_IMAGE_BINARY_BYTES = 9 * 1024 * 1024;
+var MAX_IMAGE_BASE64_CHARS = Math.ceil(MAX_IMAGE_BINARY_BYTES / 3) * 4 + 128;
+var MAX_IMAGE_REDIRECTS = 3;
+var IMAGE_FETCH_TIMEOUT_MS = 1e4;
+var defaultResolver = async (hostname) => await lookup(hostname, { all: true, verbatim: true });
+function parseIpv4(address) {
+  const parts = address.split(".");
+  if (parts.length !== 4) return null;
+  const octets = parts.map(Number);
+  if (octets.some(
+    (part, index) => !Number.isInteger(part) || part < 0 || part > 255 || String(part) !== String(Number(parts[index]))
+  )) {
+    return null;
+  }
+  return octets;
+}
+function isPrivateOrReservedIp(address) {
+  const normalized = address.replace(/^\[|\]$/g, "").toLowerCase();
+  const version = isIP(normalized);
+  if (version === 4) {
+    const octets = parseIpv4(normalized);
+    if (!octets) return true;
+    const [a, b] = octets;
+    return a === 0 || a === 10 || a === 127 || a === 100 && b >= 64 && b <= 127 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 0 || a === 192 && b === 168 || a === 192 && b === 0 && octets[2] === 2 || a === 198 && (b === 18 || b === 19) || a === 198 && b === 51 && octets[2] === 100 || a === 203 && b === 0 && octets[2] === 113 || a >= 224;
+  }
+  if (version === 6) {
+    if (normalized.includes("%")) return true;
+    if (normalized === "::" || normalized === "::1") return true;
+    if (normalized.startsWith("::ffff:")) return true;
+    if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true;
+    if (/^fe[89ab]/.test(normalized)) return true;
+    if (normalized.startsWith("ff")) return true;
+    if (normalized.startsWith("2001:db8")) return true;
+    return false;
+  }
+  return true;
+}
+function hasSupportedImageSignature(bytes) {
+  const png = bytes.length >= 8 && [137, 80, 78, 71, 13, 10, 26, 10].every(
+    (value, index) => bytes[index] === value
+  );
+  const jpeg = bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;
+  const gif = bytes.length >= 6 && (Buffer.from(bytes.subarray(0, 6)).toString("ascii") === "GIF87a" || Buffer.from(bytes.subarray(0, 6)).toString("ascii") === "GIF89a");
+  const webp = bytes.length >= 12 && Buffer.from(bytes.subarray(0, 4)).toString("ascii") === "RIFF" && Buffer.from(bytes.subarray(8, 12)).toString("ascii") === "WEBP";
+  return png || jpeg || gif || webp;
+}
+function validateImageBytes(bytes) {
+  if (bytes.byteLength === 0) {
+    throw new Error("Image data is empty.");
+  }
+  if (bytes.byteLength > MAX_IMAGE_BINARY_BYTES) {
+    throw new Error("Image exceeds the 9MB binary size limit.");
+  }
+  if (!hasSupportedImageSignature(bytes)) {
+    throw new Error("Image must be a supported PNG, JPEG, GIF, or WebP file.");
+  }
+  return bytes;
+}
+function decodeAndValidateImageBase64(value) {
+  const stripped = value.replace(/^data:[^;,]+;base64,/, "").trim();
+  if (stripped.length === 0 || stripped.length > MAX_IMAGE_BASE64_CHARS || stripped.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(stripped)) {
+    throw new Error("Image data must be valid base64.");
+  }
+  const bytes = Buffer.from(stripped, "base64");
+  return validateImageBytes(bytes);
+}
+async function readLocalImageFile(imagePath) {
+  if (!isAbsolute(imagePath)) {
+    throw new Error("imagePath must be an absolute path.");
+  }
+  const fileInfo = await stat(imagePath);
+  if (!fileInfo.isFile()) {
+    throw new Error("imagePath must refer to a regular file.");
+  }
+  if (fileInfo.size > MAX_IMAGE_BINARY_BYTES) {
+    throw new Error("Image exceeds the 9MB binary size limit.");
+  }
+  return validateImageBytes(await readFile(imagePath));
+}
+async function assertSafeImageUrl(input, resolver = defaultResolver) {
+  let url;
+  try {
+    url = new URL(input);
+  } catch {
+    throw new Error("imageUrl must be a valid URL.");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("imageUrl must use HTTP or HTTPS.");
+  }
+  if (url.username || url.password) {
+    throw new Error("imageUrl must not contain credentials.");
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local")) {
+    throw new Error("imageUrl must not target a local or private address.");
+  }
+  if (isIP(hostname)) {
+    if (isPrivateOrReservedIp(hostname)) {
+      throw new Error("imageUrl must not target a local or private address.");
+    }
+    return url;
+  }
+  const addresses = await resolver(hostname);
+  if (addresses.length === 0 || addresses.some(({ address }) => isPrivateOrReservedIp(address))) {
+    throw new Error("imageUrl must not target a local or private address.");
+  }
+  return url;
+}
+async function readResponseBytes(response) {
+  const declaredLength = Number(response.headers.get("content-length") || 0);
+  if (declaredLength > MAX_IMAGE_BINARY_BYTES) {
+    throw new Error("Image exceeds the 9MB binary size limit.");
+  }
+  if (!response.body) {
+    throw new Error("Image response has no body.");
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_IMAGE_BINARY_BYTES) {
+      await reader.cancel();
+      throw new Error("Image exceeds the 9MB binary size limit.");
+    }
+    chunks.push(value);
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+async function fetchRemoteImage(input, resolver = defaultResolver, fetchImpl = fetch) {
+  let currentUrl = await assertSafeImageUrl(input, resolver);
+  for (let redirectCount = 0; redirectCount <= MAX_IMAGE_REDIRECTS; redirectCount++) {
+    const response = await fetchImpl(currentUrl, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS)
+    });
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get("location");
+      if (!location || redirectCount === MAX_IMAGE_REDIRECTS) {
+        throw new Error("Image URL exceeded the redirect limit.");
+      }
+      currentUrl = await assertSafeImageUrl(
+        new URL(location, currentUrl).toString(),
+        resolver
+      );
+      continue;
+    }
+    if (!response.ok) {
+      throw new Error(`Failed to fetch image URL (HTTP ${response.status}).`);
+    }
+    const contentType = response.headers.get("content-type")?.toLowerCase() || "";
+    if (!contentType.startsWith("image/")) {
+      throw new Error("Image URL response must have an image content type.");
+    }
+    return validateImageBytes(await readResponseBytes(response));
+  }
+  throw new Error("Image URL exceeded the redirect limit.");
+}
+
+// src/talk_to_figma_mcp/server.ts
+var debugLoggingEnabled = process.env.FIGMA_MCP_DEBUG === "1";
 var logger = {
   info: (message) => process.stderr.write(`[INFO] ${message}
 `),
-  debug: (message) => process.stderr.write(`[DEBUG] ${message}
-`),
+  debug: (message) => {
+    if (debugLoggingEnabled) {
+      process.stderr.write(`[DEBUG] ${message}
+`);
+    }
+  },
   warn: (message) => process.stderr.write(`[WARN] ${message}
 `),
   error: (message) => process.stderr.write(`[ERROR] ${message}
-`),
-  log: (message) => process.stderr.write(`[LOG] ${message}
 `)
 };
 var ws = null;
@@ -31,18 +271,15 @@ var serverUrl = serverArg ? serverArg.split("=")[1] : "localhost";
 var WS_URL = serverUrl === "localhost" ? `ws://${serverUrl}` : `wss://${serverUrl}`;
 server.tool(
   "get_document_info",
-  "Get detailed information about the current Figma document",
-  {},
-  async () => {
+  "Get the current page summary and the full Figma page metadata index without loading other page contents",
+  documentInfoShape,
+  async ({ refresh }) => {
     try {
-      const result = await sendCommandToFigma("get_document_info");
+      const result = await sendCommandToFigma("get_document_info", {
+        refresh: Boolean(refresh)
+      });
       return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(result)
-          }
-        ]
+        content: [{ type: "text", text: JSON.stringify(result) }]
       };
     } catch (error) {
       return {
@@ -50,6 +287,50 @@ server.tool(
           {
             type: "text",
             text: `Error getting document info: ${error instanceof Error ? error.message : String(error)}`
+          }
+        ]
+      };
+    }
+  }
+);
+server.tool(
+  "get_page_info",
+  "Load one Figma page internally and return its top-level nodes without changing the visible page",
+  pageIdShape,
+  async ({ pageId }) => {
+    try {
+      const result = await sendCommandToFigma("get_page_info", { pageId });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error getting page info: ${error instanceof Error ? error.message : String(error)}`
+          }
+        ]
+      };
+    }
+  }
+);
+server.tool(
+  "switch_page",
+  "Switch the visible Figma Desktop canvas to a specific page. This changes what the user is currently viewing.",
+  pageIdShape,
+  async ({ pageId }) => {
+    try {
+      const result = await sendCommandToFigma("switch_page", { pageId });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error switching page: ${error instanceof Error ? error.message : String(error)}`
           }
         ]
       };
@@ -114,7 +395,7 @@ server.tool(
   "get_node_info",
   "Get detailed information about a specific node in Figma",
   {
-    nodeId: z.string().describe("The ID of the node to get information about")
+    nodeId: z3.string().describe("The ID of the node to get information about")
   },
   async ({ nodeId }) => {
     try {
@@ -218,7 +499,7 @@ server.tool(
   "get_nodes_info",
   "Get detailed information about multiple nodes in Figma",
   {
-    nodeIds: z.array(z.string()).describe("Array of node IDs to get information about")
+    nodeIds: z3.array(z3.string()).describe("Array of node IDs to get information about")
   },
   async ({ nodeIds }) => {
     try {
@@ -252,14 +533,17 @@ server.tool(
   "create_rectangle",
   "Create a new rectangle in Figma",
   {
-    x: z.number().describe("X position"),
-    y: z.number().describe("Y position"),
-    width: z.number().describe("Width of the rectangle"),
-    height: z.number().describe("Height of the rectangle"),
-    name: z.string().optional().describe("Optional name for the rectangle"),
-    parentId: z.string().optional().describe("Optional parent node ID to append the rectangle to")
+    x: z3.number().describe("X position"),
+    y: z3.number().describe("Y position"),
+    width: z3.number().describe("Width of the rectangle"),
+    height: z3.number().describe("Height of the rectangle"),
+    name: z3.string().optional().describe("Optional name for the rectangle"),
+    parentId: z3.string().optional().describe("Optional parent node ID to append the rectangle to"),
+    pageId: pageIdField.optional().describe(
+      "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
+    )
   },
-  async ({ x, y, width, height, name, parentId }) => {
+  async ({ x, y, width, height, name, parentId, pageId }) => {
     try {
       const result = await sendCommandToFigma("create_rectangle", {
         x,
@@ -267,7 +551,8 @@ server.tool(
         width,
         height,
         name: name || "Rectangle",
-        parentId
+        parentId,
+        pageId
       });
       return {
         content: [
@@ -293,36 +578,39 @@ server.tool(
   "create_frame",
   "Create a new frame in Figma",
   {
-    x: z.number().describe("X position"),
-    y: z.number().describe("Y position"),
-    width: z.number().describe("Width of the frame"),
-    height: z.number().describe("Height of the frame"),
-    name: z.string().optional().describe("Optional name for the frame"),
-    parentId: z.string().optional().describe("Optional parent node ID to append the frame to"),
-    fillColor: z.object({
-      r: z.number().min(0).max(1).describe("Red component (0-1)"),
-      g: z.number().min(0).max(1).describe("Green component (0-1)"),
-      b: z.number().min(0).max(1).describe("Blue component (0-1)"),
-      a: z.number().min(0).max(1).optional().describe("Alpha component (0-1)")
+    x: z3.number().describe("X position"),
+    y: z3.number().describe("Y position"),
+    width: z3.number().describe("Width of the frame"),
+    height: z3.number().describe("Height of the frame"),
+    name: z3.string().optional().describe("Optional name for the frame"),
+    parentId: z3.string().optional().describe("Optional parent node ID to append the frame to"),
+    pageId: pageIdField.optional().describe(
+      "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
+    ),
+    fillColor: z3.object({
+      r: z3.number().min(0).max(1).describe("Red component (0-1)"),
+      g: z3.number().min(0).max(1).describe("Green component (0-1)"),
+      b: z3.number().min(0).max(1).describe("Blue component (0-1)"),
+      a: z3.number().min(0).max(1).optional().describe("Alpha component (0-1)")
     }).optional().describe("Fill color in RGBA format"),
-    strokeColor: z.object({
-      r: z.number().min(0).max(1).describe("Red component (0-1)"),
-      g: z.number().min(0).max(1).describe("Green component (0-1)"),
-      b: z.number().min(0).max(1).describe("Blue component (0-1)"),
-      a: z.number().min(0).max(1).optional().describe("Alpha component (0-1)")
+    strokeColor: z3.object({
+      r: z3.number().min(0).max(1).describe("Red component (0-1)"),
+      g: z3.number().min(0).max(1).describe("Green component (0-1)"),
+      b: z3.number().min(0).max(1).describe("Blue component (0-1)"),
+      a: z3.number().min(0).max(1).optional().describe("Alpha component (0-1)")
     }).optional().describe("Stroke color in RGBA format"),
-    strokeWeight: z.number().positive().optional().describe("Stroke weight"),
-    layoutMode: z.enum(["NONE", "HORIZONTAL", "VERTICAL"]).optional().describe("Auto-layout mode for the frame"),
-    layoutWrap: z.enum(["NO_WRAP", "WRAP"]).optional().describe("Whether the auto-layout frame wraps its children"),
-    paddingTop: z.number().optional().describe("Top padding for auto-layout frame"),
-    paddingRight: z.number().optional().describe("Right padding for auto-layout frame"),
-    paddingBottom: z.number().optional().describe("Bottom padding for auto-layout frame"),
-    paddingLeft: z.number().optional().describe("Left padding for auto-layout frame"),
-    primaryAxisAlignItems: z.enum(["MIN", "MAX", "CENTER", "SPACE_BETWEEN"]).optional().describe("Primary axis alignment for auto-layout frame. Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
-    counterAxisAlignItems: z.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment for auto-layout frame"),
-    layoutSizingHorizontal: z.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode for auto-layout frame"),
-    layoutSizingVertical: z.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode for auto-layout frame"),
-    itemSpacing: z.number().optional().describe("Distance between children in auto-layout frame. Note: This value will be ignored if primaryAxisAlignItems is set to SPACE_BETWEEN.")
+    strokeWeight: z3.number().positive().optional().describe("Stroke weight"),
+    layoutMode: z3.enum(["NONE", "HORIZONTAL", "VERTICAL"]).optional().describe("Auto-layout mode for the frame"),
+    layoutWrap: z3.enum(["NO_WRAP", "WRAP"]).optional().describe("Whether the auto-layout frame wraps its children"),
+    paddingTop: z3.number().optional().describe("Top padding for auto-layout frame"),
+    paddingRight: z3.number().optional().describe("Right padding for auto-layout frame"),
+    paddingBottom: z3.number().optional().describe("Bottom padding for auto-layout frame"),
+    paddingLeft: z3.number().optional().describe("Left padding for auto-layout frame"),
+    primaryAxisAlignItems: z3.enum(["MIN", "MAX", "CENTER", "SPACE_BETWEEN"]).optional().describe("Primary axis alignment for auto-layout frame. Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
+    counterAxisAlignItems: z3.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment for auto-layout frame"),
+    layoutSizingHorizontal: z3.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode for auto-layout frame"),
+    layoutSizingVertical: z3.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode for auto-layout frame"),
+    itemSpacing: z3.number().optional().describe("Distance between children in auto-layout frame. Note: This value will be ignored if primaryAxisAlignItems is set to SPACE_BETWEEN.")
   },
   async ({
     x,
@@ -331,6 +619,7 @@ server.tool(
     height,
     name,
     parentId,
+    pageId,
     fillColor,
     strokeColor,
     strokeWeight,
@@ -354,6 +643,7 @@ server.tool(
         height,
         name: name || "Frame",
         parentId,
+        pageId,
         fillColor: fillColor || { r: 1, g: 1, b: 1, a: 1 },
         strokeColor,
         strokeWeight,
@@ -394,21 +684,24 @@ server.tool(
   "create_text",
   "Create a new text element in Figma",
   {
-    x: z.number().describe("X position"),
-    y: z.number().describe("Y position"),
-    text: z.string().describe("Text content"),
-    fontSize: z.number().optional().describe("Font size (default: 14)"),
-    fontWeight: z.number().optional().describe("Font weight (e.g., 400 for Regular, 700 for Bold)"),
-    fontColor: z.object({
-      r: z.number().min(0).max(1).describe("Red component (0-1)"),
-      g: z.number().min(0).max(1).describe("Green component (0-1)"),
-      b: z.number().min(0).max(1).describe("Blue component (0-1)"),
-      a: z.number().min(0).max(1).optional().describe("Alpha component (0-1)")
+    x: z3.number().describe("X position"),
+    y: z3.number().describe("Y position"),
+    text: z3.string().describe("Text content"),
+    fontSize: z3.number().optional().describe("Font size (default: 14)"),
+    fontWeight: z3.number().optional().describe("Font weight (e.g., 400 for Regular, 700 for Bold)"),
+    fontColor: z3.object({
+      r: z3.number().min(0).max(1).describe("Red component (0-1)"),
+      g: z3.number().min(0).max(1).describe("Green component (0-1)"),
+      b: z3.number().min(0).max(1).describe("Blue component (0-1)"),
+      a: z3.number().min(0).max(1).optional().describe("Alpha component (0-1)")
     }).optional().describe("Font color in RGBA format"),
-    name: z.string().optional().describe("Semantic layer name for the text node"),
-    parentId: z.string().optional().describe("Optional parent node ID to append the text to")
+    name: z3.string().optional().describe("Semantic layer name for the text node"),
+    parentId: z3.string().optional().describe("Optional parent node ID to append the text to"),
+    pageId: pageIdField.optional().describe(
+      "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
+    )
   },
-  async ({ x, y, text, fontSize, fontWeight, fontColor, name, parentId }) => {
+  async ({ x, y, text, fontSize, fontWeight, fontColor, name, parentId, pageId }) => {
     try {
       const result = await sendCommandToFigma("create_text", {
         x,
@@ -418,7 +711,8 @@ server.tool(
         fontWeight: fontWeight || 400,
         fontColor: fontColor || { r: 0, g: 0, b: 0, a: 1 },
         name: name || "Text",
-        parentId
+        parentId,
+        pageId
       });
       const typedResult = result;
       return {
@@ -445,11 +739,11 @@ server.tool(
   "set_fill_color",
   "Set the fill color of a node in Figma can be TextNode or FrameNode",
   {
-    nodeId: z.string().describe("The ID of the node to modify"),
-    r: z.number().min(0).max(1).describe("Red component (0-1)"),
-    g: z.number().min(0).max(1).describe("Green component (0-1)"),
-    b: z.number().min(0).max(1).describe("Blue component (0-1)"),
-    a: z.number().min(0).max(1).optional().describe("Alpha component (0-1)")
+    nodeId: z3.string().describe("The ID of the node to modify"),
+    r: z3.number().min(0).max(1).describe("Red component (0-1)"),
+    g: z3.number().min(0).max(1).describe("Green component (0-1)"),
+    b: z3.number().min(0).max(1).describe("Blue component (0-1)"),
+    a: z3.number().min(0).max(1).optional().describe("Alpha component (0-1)")
   },
   async ({ nodeId, r, g, b, a }) => {
     try {
@@ -482,12 +776,12 @@ server.tool(
   "set_stroke_color",
   "Set the stroke color of a node in Figma",
   {
-    nodeId: z.string().describe("The ID of the node to modify"),
-    r: z.number().min(0).max(1).describe("Red component (0-1)"),
-    g: z.number().min(0).max(1).describe("Green component (0-1)"),
-    b: z.number().min(0).max(1).describe("Blue component (0-1)"),
-    a: z.number().min(0).max(1).optional().describe("Alpha component (0-1)"),
-    weight: z.number().positive().optional().describe("Stroke weight")
+    nodeId: z3.string().describe("The ID of the node to modify"),
+    r: z3.number().min(0).max(1).describe("Red component (0-1)"),
+    g: z3.number().min(0).max(1).describe("Green component (0-1)"),
+    b: z3.number().min(0).max(1).describe("Blue component (0-1)"),
+    a: z3.number().min(0).max(1).optional().describe("Alpha component (0-1)"),
+    weight: z3.number().positive().optional().describe("Stroke weight")
   },
   async ({ nodeId, r, g, b, a, weight }) => {
     try {
@@ -521,9 +815,9 @@ server.tool(
   "move_node",
   "Move a node to a new position in Figma",
   {
-    nodeId: z.string().describe("The ID of the node to move"),
-    x: z.number().describe("New X position"),
-    y: z.number().describe("New Y position")
+    nodeId: z3.string().describe("The ID of the node to move"),
+    x: z3.number().describe("New X position"),
+    y: z3.number().describe("New Y position")
   },
   async ({ nodeId, x, y }) => {
     try {
@@ -553,9 +847,9 @@ server.tool(
   "clone_node",
   "Clone an existing node in Figma",
   {
-    nodeId: z.string().describe("The ID of the node to clone"),
-    x: z.number().optional().describe("New X position for the clone"),
-    y: z.number().optional().describe("New Y position for the clone")
+    nodeId: z3.string().describe("The ID of the node to clone"),
+    x: z3.number().optional().describe("New X position for the clone"),
+    y: z3.number().optional().describe("New Y position for the clone")
   },
   async ({ nodeId, x, y }) => {
     try {
@@ -585,9 +879,9 @@ server.tool(
   "resize_node",
   "Resize a node in Figma",
   {
-    nodeId: z.string().describe("The ID of the node to resize"),
-    width: z.number().positive().describe("New width"),
-    height: z.number().positive().describe("New height")
+    nodeId: z3.string().describe("The ID of the node to resize"),
+    width: z3.number().positive().describe("New width"),
+    height: z3.number().positive().describe("New height")
   },
   async ({ nodeId, width, height }) => {
     try {
@@ -621,7 +915,7 @@ server.tool(
   "delete_node",
   "Delete a node from Figma",
   {
-    nodeId: z.string().describe("The ID of the node to delete")
+    nodeId: z3.string().describe("The ID of the node to delete")
   },
   async ({ nodeId }) => {
     try {
@@ -650,7 +944,7 @@ server.tool(
   "delete_multiple_nodes",
   "Delete multiple nodes from Figma at once",
   {
-    nodeIds: z.array(z.string()).describe("Array of node IDs to delete")
+    nodeIds: z3.array(z3.string()).describe("Array of node IDs to delete")
   },
   async ({ nodeIds }) => {
     try {
@@ -679,9 +973,9 @@ server.tool(
   "export_node_as_image",
   "Export a node as an image from Figma",
   {
-    nodeId: z.string().describe("The ID of the node to export"),
-    format: z.enum(["PNG", "JPG", "SVG", "PDF"]).optional().describe("Export format"),
-    scale: z.number().positive().optional().describe("Export scale")
+    nodeId: z3.string().describe("The ID of the node to export"),
+    format: z3.enum(["PNG", "JPG", "SVG", "PDF"]).optional().describe("Export format"),
+    scale: z3.number().positive().optional().describe("Export scale")
   },
   async ({ nodeId, format, scale }) => {
     try {
@@ -716,8 +1010,8 @@ server.tool(
   "set_text_content",
   "Set the text content of an existing text node in Figma",
   {
-    nodeId: z.string().describe("The ID of the text node to modify"),
-    text: z.string().describe("New text content")
+    nodeId: z3.string().describe("The ID of the text node to modify"),
+    text: z3.string().describe("New text content")
   },
   async ({ nodeId, text }) => {
     try {
@@ -775,18 +1069,17 @@ server.tool(
 );
 server.tool(
   "get_local_components",
-  "Get all local components from the Figma document",
-  {},
-  async () => {
+  "Get local components from selected pages. With no page scope, scans all pages for backward compatibility.",
+  pageScopeShape,
+  async ({ pageId, pageIds }) => {
     try {
-      const result = await sendCommandToFigma("get_local_components");
+      assertExclusivePageScope({ pageId, pageIds });
+      const result = await sendCommandToFigma("get_local_components", {
+        pageId,
+        pageIds
+      });
       return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(result)
-          }
-        ]
+        content: [{ type: "text", text: JSON.stringify(result) }]
       };
     } catch (error) {
       return {
@@ -804,8 +1097,8 @@ server.tool(
   "get_annotations",
   "Get all annotations in the current document or specific node",
   {
-    nodeId: z.string().describe("node ID to get annotations for specific node"),
-    includeCategories: z.boolean().optional().default(true).describe("Whether to include category information")
+    nodeId: z3.string().describe("node ID to get annotations for specific node"),
+    includeCategories: z3.boolean().optional().default(true).describe("Whether to include category information")
   },
   async ({ nodeId, includeCategories }) => {
     try {
@@ -837,12 +1130,12 @@ server.tool(
   "set_annotation",
   "Create or update an annotation",
   {
-    nodeId: z.string().describe("The ID of the node to annotate"),
-    annotationId: z.string().optional().describe("The ID of the annotation to update (if updating existing annotation)"),
-    labelMarkdown: z.string().describe("The annotation text in markdown format"),
-    categoryId: z.string().optional().describe("The ID of the annotation category"),
-    properties: z.array(z.object({
-      type: z.string()
+    nodeId: z3.string().describe("The ID of the node to annotate"),
+    annotationId: z3.string().optional().describe("The ID of the annotation to update (if updating existing annotation)"),
+    labelMarkdown: z3.string().describe("The annotation text in markdown format"),
+    categoryId: z3.string().optional().describe("The ID of the annotation category"),
+    properties: z3.array(z3.object({
+      type: z3.string()
     })).optional().describe("Additional properties for the annotation")
   },
   async ({ nodeId, annotationId, labelMarkdown, categoryId, properties }) => {
@@ -878,15 +1171,15 @@ server.tool(
   "set_multiple_annotations",
   "Set multiple annotations parallelly in a node",
   {
-    nodeId: z.string().describe("The ID of the node containing the elements to annotate"),
-    annotations: z.array(
-      z.object({
-        nodeId: z.string().describe("The ID of the node to annotate"),
-        labelMarkdown: z.string().describe("The annotation text in markdown format"),
-        categoryId: z.string().optional().describe("The ID of the annotation category"),
-        annotationId: z.string().optional().describe("The ID of the annotation to update (if updating existing annotation)"),
-        properties: z.array(z.object({
-          type: z.string()
+    nodeId: z3.string().describe("The ID of the node containing the elements to annotate"),
+    annotations: z3.array(
+      z3.object({
+        nodeId: z3.string().describe("The ID of the node to annotate"),
+        labelMarkdown: z3.string().describe("The annotation text in markdown format"),
+        categoryId: z3.string().optional().describe("The ID of the annotation category"),
+        annotationId: z3.string().optional().describe("The ID of the annotation to update (if updating existing annotation)"),
+        properties: z3.array(z3.object({
+          type: z3.string()
         })).optional().describe("Additional properties for the annotation")
       })
     ).describe("Array of annotations to apply")
@@ -957,20 +1250,24 @@ server.tool(
   "create_component_instance",
   "Create an instance of a component in Figma. For LOCAL components (from get_local_components), use componentId with the id field. For published LIBRARY components, use componentKey with the publishedKey field.",
   {
-    componentId: z.string().optional().describe("ID of a local component (use the id field from get_local_components result). Use this for unpublished/local components."),
-    componentKey: z.string().optional().describe("Key of a published library component to instantiate (use the publishedKey field from get_local_components result). Only works for published components."),
-    x: z.number().describe("X position"),
-    y: z.number().describe("Y position"),
-    parentId: z.string().optional().describe("Optional parent node ID to place the instance into")
+    componentId: z3.string().optional().describe("ID of a local component (use the id field from get_local_components result). Use this for unpublished/local components."),
+    componentKey: z3.string().optional().describe("Key of a published library component to instantiate (use the publishedKey field from get_local_components result). Only works for published components."),
+    x: z3.number().describe("X position"),
+    y: z3.number().describe("Y position"),
+    parentId: z3.string().optional().describe("Optional parent node ID to place the instance into"),
+    pageId: pageIdField.optional().describe(
+      "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
+    )
   },
-  async ({ componentId, componentKey, x, y, parentId }) => {
+  async ({ componentId, componentKey, x, y, parentId, pageId }) => {
     try {
       const result = await sendCommandToFigma("create_component_instance", {
         componentId,
         componentKey,
         x,
         y,
-        parentId
+        parentId,
+        pageId
       });
       const typedResult = result;
       return {
@@ -997,7 +1294,7 @@ server.tool(
   "get_instance_overrides",
   "Get all override properties from a selected component instance. These overrides can be applied to other instances, which will swap them to match the source component.",
   {
-    nodeId: z.string().optional().describe("Optional ID of the component instance to get overrides from. If not provided, currently selected instance will be used.")
+    nodeId: z3.string().optional().describe("Optional ID of the component instance to get overrides from. If not provided, currently selected instance will be used.")
   },
   async ({ nodeId }) => {
     try {
@@ -1029,8 +1326,8 @@ server.tool(
   "set_instance_overrides",
   "Apply previously copied overrides to selected component instances. Target instances will be swapped to the source component and all copied override properties will be applied.",
   {
-    sourceInstanceId: z.string().describe("ID of the source component instance"),
-    targetNodeIds: z.array(z.string()).describe("Array of target instance IDs. Currently selected instances will be used.")
+    sourceInstanceId: z3.string().describe("ID of the source component instance"),
+    targetNodeIds: z3.array(z3.string()).describe("Array of target instance IDs. Currently selected instances will be used.")
   },
   async ({ sourceInstanceId, targetNodeIds }) => {
     try {
@@ -1075,9 +1372,9 @@ server.tool(
   "set_corner_radius",
   "Set the corner radius of a node in Figma",
   {
-    nodeId: z.string().describe("The ID of the node to modify"),
-    radius: z.number().min(0).describe("Corner radius value"),
-    corners: z.array(z.boolean()).length(4).optional().describe(
+    nodeId: z3.string().describe("The ID of the node to modify"),
+    radius: z3.number().min(0).describe("Corner radius value"),
+    corners: z3.array(z3.boolean()).length(4).optional().describe(
       "Optional array of 4 booleans to specify which corners to round [topLeft, topRight, bottomRight, bottomLeft]"
     )
   },
@@ -1122,9 +1419,12 @@ server.prompt(
             text: `When working with Figma designs, follow these best practices:
 
 1. Start with Document Structure:
-   - First use get_document_info() to understand the current document
-   - Plan your layout hierarchy before creating elements
-   - Create a main container frame for each screen/section
+   - Call get_document_info() once after joining the channel.
+   - Retain the returned page IDs and reuse them instead of rescanning all pages.
+   - Use get_page_info(pageId) or page-scoped searches only for pages needed by the task.
+   - Use switch_page(pageId) only when the user needs the visible canvas to change.
+   - Plan your layout hierarchy before creating elements.
+   - Create a main container frame for each screen/section.
 
 2. Naming Conventions:
    - Use descriptive, semantic names for all elements
@@ -1222,20 +1522,28 @@ server.tool(
   "scan_text_nodes",
   "Scan all text nodes in the selected Figma node",
   {
-    nodeId: z.string().describe("ID of the node to scan")
+    nodeId: z3.string().optional().describe("Optional node root; cannot be combined with pageId or pageIds"),
+    ...pageScopeShape
   },
-  async ({ nodeId }) => {
+  async ({ nodeId, pageId, pageIds }) => {
     try {
+      assertExclusivePageScope({ pageId, pageIds });
+      if (nodeId && (pageId || pageIds)) {
+        throw new Error("nodeId cannot be combined with pageId or pageIds");
+      }
+      if (!nodeId && !pageId && !pageIds) {
+        throw new Error("Provide nodeId, pageId, or pageIds");
+      }
       const initialStatus = {
         type: "text",
         text: "Starting text node scanning. This may take a moment for large designs..."
       };
       const result = await sendCommandToFigma("scan_text_nodes", {
         nodeId,
+        pageId,
+        pageIds,
         useChunking: true,
-        // Enable chunking on the plugin side
         chunkSize: 10
-        // Process 10 nodes at a time
       });
       if (result && typeof result === "object" && "chunks" in result) {
         const typedResult = result;
@@ -1283,17 +1591,27 @@ server.tool(
   "scan_nodes_by_types",
   "Scan for child nodes with specific types in the selected Figma node",
   {
-    nodeId: z.string().describe("ID of the node to scan"),
-    types: z.array(z.string()).describe("Array of node types to find in the child nodes (e.g. ['COMPONENT', 'FRAME'])")
+    nodeId: z3.string().optional().describe("Optional node root; cannot be combined with pageId or pageIds"),
+    ...pageScopeShape,
+    types: z3.array(z3.string()).min(1).describe("Node types to find, such as COMPONENT or FRAME")
   },
-  async ({ nodeId, types }) => {
+  async ({ nodeId, pageId, pageIds, types }) => {
     try {
+      assertExclusivePageScope({ pageId, pageIds });
+      if (nodeId && (pageId || pageIds)) {
+        throw new Error("nodeId cannot be combined with pageId or pageIds");
+      }
+      if (!nodeId && !pageId && !pageIds) {
+        throw new Error("Provide nodeId, pageId, or pageIds");
+      }
       const initialStatus = {
         type: "text",
         text: `Starting node type scanning for types: ${types.join(", ")}...`
       };
       const result = await sendCommandToFigma("scan_nodes_by_types", {
         nodeId,
+        pageId,
+        pageIds,
         types
       });
       if (result && typeof result === "object" && "matchingNodes" in result) {
@@ -1470,11 +1788,11 @@ server.tool(
   "set_multiple_text_contents",
   "Set multiple text contents parallelly in a node",
   {
-    nodeId: z.string().describe("The ID of the node containing the text nodes to replace"),
-    text: z.array(
-      z.object({
-        nodeId: z.string().describe("The ID of the text node"),
-        text: z.string().describe("The replacement text")
+    nodeId: z3.string().describe("The ID of the node containing the text nodes to replace"),
+    text: z3.array(
+      z3.object({
+        nodeId: z3.string().describe("The ID of the text node"),
+        text: z3.string().describe("The replacement text")
       })
     ).describe("Array of text node IDs and their replacement texts")
   },
@@ -1753,9 +2071,9 @@ server.tool(
   "set_layout_mode",
   "Set the layout mode and wrap behavior of a frame in Figma",
   {
-    nodeId: z.string().describe("The ID of the frame to modify"),
-    layoutMode: z.enum(["NONE", "HORIZONTAL", "VERTICAL"]).describe("Layout mode for the frame"),
-    layoutWrap: z.enum(["NO_WRAP", "WRAP"]).optional().describe("Whether the auto-layout frame wraps its children")
+    nodeId: z3.string().describe("The ID of the frame to modify"),
+    layoutMode: z3.enum(["NONE", "HORIZONTAL", "VERTICAL"]).describe("Layout mode for the frame"),
+    layoutWrap: z3.enum(["NO_WRAP", "WRAP"]).optional().describe("Whether the auto-layout frame wraps its children")
   },
   async ({ nodeId, layoutMode, layoutWrap }) => {
     try {
@@ -1789,11 +2107,11 @@ server.tool(
   "set_padding",
   "Set padding values for an auto-layout frame in Figma",
   {
-    nodeId: z.string().describe("The ID of the frame to modify"),
-    paddingTop: z.number().optional().describe("Top padding value"),
-    paddingRight: z.number().optional().describe("Right padding value"),
-    paddingBottom: z.number().optional().describe("Bottom padding value"),
-    paddingLeft: z.number().optional().describe("Left padding value")
+    nodeId: z3.string().describe("The ID of the frame to modify"),
+    paddingTop: z3.number().optional().describe("Top padding value"),
+    paddingRight: z3.number().optional().describe("Right padding value"),
+    paddingBottom: z3.number().optional().describe("Bottom padding value"),
+    paddingLeft: z3.number().optional().describe("Left padding value")
   },
   async ({ nodeId, paddingTop, paddingRight, paddingBottom, paddingLeft }) => {
     try {
@@ -1835,9 +2153,9 @@ server.tool(
   "set_axis_align",
   "Set primary and counter axis alignment for an auto-layout frame in Figma",
   {
-    nodeId: z.string().describe("The ID of the frame to modify"),
-    primaryAxisAlignItems: z.enum(["MIN", "MAX", "CENTER", "SPACE_BETWEEN"]).optional().describe("Primary axis alignment (MIN/MAX = left/right in horizontal, top/bottom in vertical). Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
-    counterAxisAlignItems: z.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment (MIN/MAX = top/bottom in horizontal, left/right in vertical)")
+    nodeId: z3.string().describe("The ID of the frame to modify"),
+    primaryAxisAlignItems: z3.enum(["MIN", "MAX", "CENTER", "SPACE_BETWEEN"]).optional().describe("Primary axis alignment (MIN/MAX = left/right in horizontal, top/bottom in vertical). Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
+    counterAxisAlignItems: z3.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment (MIN/MAX = top/bottom in horizontal, left/right in vertical)")
   },
   async ({ nodeId, primaryAxisAlignItems, counterAxisAlignItems }) => {
     try {
@@ -1875,9 +2193,9 @@ server.tool(
   "set_layout_sizing",
   "Set horizontal and vertical sizing modes for an auto-layout frame in Figma",
   {
-    nodeId: z.string().describe("The ID of the frame to modify"),
-    layoutSizingHorizontal: z.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode (HUG for frames/text only, FILL for auto-layout children only)"),
-    layoutSizingVertical: z.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode (HUG for frames/text only, FILL for auto-layout children only)")
+    nodeId: z3.string().describe("The ID of the frame to modify"),
+    layoutSizingHorizontal: z3.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode (HUG for frames/text only, FILL for auto-layout children only)"),
+    layoutSizingVertical: z3.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode (HUG for frames/text only, FILL for auto-layout children only)")
   },
   async ({ nodeId, layoutSizingHorizontal, layoutSizingVertical }) => {
     try {
@@ -1915,9 +2233,9 @@ server.tool(
   "set_item_spacing",
   "Set distance between children in an auto-layout frame",
   {
-    nodeId: z.string().describe("The ID of the frame to modify"),
-    itemSpacing: z.number().optional().describe("Distance between children. Note: This value will be ignored if primaryAxisAlignItems is set to SPACE_BETWEEN."),
-    counterAxisSpacing: z.number().optional().describe("Distance between wrapped rows/columns. Only works when layoutWrap is set to WRAP.")
+    nodeId: z3.string().describe("The ID of the frame to modify"),
+    itemSpacing: z3.number().optional().describe("Distance between children. Note: This value will be ignored if primaryAxisAlignItems is set to SPACE_BETWEEN."),
+    counterAxisSpacing: z3.number().optional().describe("Distance between wrapped rows/columns. Only works when layoutWrap is set to WRAP.")
   },
   async ({ nodeId, itemSpacing, counterAxisSpacing }) => {
     try {
@@ -1953,7 +2271,7 @@ server.tool(
   "get_reactions",
   "Get Figma Prototyping Reactions from multiple nodes. CRITICAL: The output MUST be processed using the 'reaction_to_connector_strategy' prompt IMMEDIATELY to generate parameters for connector lines via the 'create_connections' tool.",
   {
-    nodeIds: z.array(z.string()).describe("Array of node IDs to get reactions from")
+    nodeIds: z3.array(z3.string()).describe("Array of node IDs to get reactions from")
   },
   async ({ nodeIds }) => {
     try {
@@ -1990,7 +2308,7 @@ server.tool(
   "set_default_connector",
   "Set a copied connector node as the default connector",
   {
-    connectorId: z.string().optional().describe("The ID of the connector node to set as default")
+    connectorId: z3.string().optional().describe("The ID of the connector node to set as default")
   },
   async ({ connectorId }) => {
     try {
@@ -2021,10 +2339,10 @@ server.tool(
   "create_connections",
   "Create connections between nodes using the default connector style",
   {
-    connections: z.array(z.object({
-      startNodeId: z.string().describe("ID of the starting node"),
-      endNodeId: z.string().describe("ID of the ending node"),
-      text: z.string().optional().describe("Optional text to display on the connector")
+    connections: z3.array(z3.object({
+      startNodeId: z3.string().describe("ID of the starting node"),
+      endNodeId: z3.string().describe("ID of the ending node"),
+      text: z3.string().optional().describe("Optional text to display on the connector")
     })).describe("Array of node connections to create")
   },
   async ({ connections }) => {
@@ -2064,9 +2382,9 @@ server.tool(
 );
 server.tool(
   "set_focus",
-  "Set focus on a specific node in Figma by selecting it and scrolling viewport to it",
+  "Focus a node by selecting it and scrolling to it. If the node is on another page, this visibly switches the Figma page.",
   {
-    nodeId: z.string().describe("The ID of the node to focus on")
+    nodeId: z3.string().describe("The ID of the node to focus on")
   },
   async ({ nodeId }) => {
     try {
@@ -2076,7 +2394,7 @@ server.tool(
         content: [
           {
             type: "text",
-            text: `Focused on node "${typedResult.name}" (ID: ${typedResult.id})`
+            text: `Focused on node "${typedResult.name}" (ID: ${typedResult.id}) on page "${typedResult.pageName}" (${typedResult.pageId}). Visible page changed: ${typedResult.pageChanged}.`
           }
         ]
       };
@@ -2094,9 +2412,9 @@ server.tool(
 );
 server.tool(
   "set_selections",
-  "Set selection to multiple nodes in Figma and scroll viewport to show them",
+  "Select multiple nodes from one page and scroll to show them. Nodes from different pages are rejected; another target page is visibly opened when required.",
   {
-    nodeIds: z.array(z.string()).describe("Array of node IDs to select")
+    nodeIds: z3.array(z3.string()).describe("Array of node IDs to select")
   },
   async ({ nodeIds }) => {
     try {
@@ -2106,7 +2424,7 @@ server.tool(
         content: [
           {
             type: "text",
-            text: `Selected ${typedResult.count} nodes: ${typedResult.selectedNodes.map((node) => `"${node.name}" (${node.id})`).join(", ")}`
+            text: `Selected ${typedResult.count} nodes on page "${typedResult.pageName}" (${typedResult.pageId}); visible page changed: ${typedResult.pageChanged}. Nodes: ${typedResult.selectedNodes.map((node) => `"${node.name}" (${node.id})`).join(", ")}`
           }
         ]
       };
@@ -2211,52 +2529,61 @@ function connectToFigma(port = 3055) {
   }
   const wsUrl = serverUrl === "localhost" ? `${WS_URL}:${port}` : WS_URL;
   logger.info(`Connecting to Figma socket server at ${wsUrl}...`);
-  ws = new WebSocket(wsUrl);
+  ws = new WebSocket(wsUrl, {
+    maxPayload: MCP_WEBSOCKET_MAX_PAYLOAD_BYTES,
+    perMessageDeflate: false,
+    handshakeTimeout: 1e4
+  });
   ws.on("open", () => {
     logger.info("Connected to Figma socket server");
     currentChannel = null;
   });
   ws.on("message", (data) => {
     try {
-      const json = JSON.parse(data);
+      const json = JSON.parse(data.toString());
+      logger.debug(`Received relay message ${summarizeMcpMessage(json)}`);
       if (json.type === "progress_update") {
-        const progressData = json.message.data;
+        const progressData = json.message?.data;
         const requestId = json.id || "";
-        if (requestId && pendingRequests.has(requestId)) {
+        if (requestId && pendingRequests.has(requestId) && progressData) {
           const request = pendingRequests.get(requestId);
           request.lastActivity = Date.now();
           clearTimeout(request.timeout);
           request.timeout = setTimeout(() => {
             if (pendingRequests.has(requestId)) {
-              logger.error(`Request ${requestId} timed out after extended period of inactivity`);
+              logger.error(
+                `Request ${requestId} timed out after extended inactivity`
+              );
               pendingRequests.delete(requestId);
               request.reject(new Error("Request to Figma timed out"));
             }
           }, 6e4);
-          logger.info(`Progress update for ${progressData.commandType}: ${progressData.progress}% - ${progressData.message}`);
+          logger.info(
+            `Progress ${progressData.commandType}: ${progressData.progress}%`
+          );
           if (progressData.status === "completed" && progressData.progress === 100) {
-            logger.info(`Operation ${progressData.commandType} completed, waiting for final result`);
+            logger.info(
+              `Operation ${progressData.commandType} completed; awaiting final response`
+            );
           }
         }
         return;
       }
       const myResponse = json.message;
-      logger.debug(`Received message: ${JSON.stringify(myResponse)}`);
-      logger.log("myResponse" + JSON.stringify(myResponse));
-      if (myResponse.id && pendingRequests.has(myResponse.id) && myResponse.result) {
+      if (myResponse && typeof myResponse === "object" && typeof myResponse.id === "string" && pendingRequests.has(myResponse.id)) {
         const request = pendingRequests.get(myResponse.id);
         clearTimeout(request.timeout);
-        if (myResponse.error) {
-          logger.error(`Error from Figma: ${myResponse.error}`);
-          request.reject(new Error(myResponse.error));
+        if ("error" in myResponse && myResponse.error) {
+          logger.error(`Figma command ${myResponse.id} returned an error`);
+          request.reject(new Error(String(myResponse.error)));
+        } else if ("result" in myResponse) {
+          request.resolve(myResponse.result);
         } else {
-          if (myResponse.result) {
-            request.resolve(myResponse.result);
-          }
+          request.reject(new Error("Malformed response from Figma relay"));
         }
         pendingRequests.delete(myResponse.id);
       } else {
-        logger.info(`Received broadcast message: ${JSON.stringify(myResponse)}`);
+        logger.debug(`Ignored relay message ${summarizeMcpMessage(json)}`);
       }
     } catch (error) {
       logger.error(`Error parsing message: ${error instanceof Error ? error.message : String(error)}`);
@@ -2284,7 +2611,7 @@ async function joinChannel(channelName) {
   try {
     await sendCommandToFigma("join", { channel: channelName });
     currentChannel = channelName;
-    logger.info(`Joined channel: ${channelName}`);
+    logger.info("Joined Figma relay channel");
   } catch (error) {
     logger.error(`Failed to join channel: ${error instanceof Error ? error.message : String(error)}`);
     throw error;
@@ -2302,7 +2629,7 @@ function sendCommandToFigma(command, params = {}, timeoutMs = 3e4) {
       reject(new Error("Must join a channel before sending commands"));
       return;
     }
-    const id = uuidv4();
+    const id = randomUUID();
     const request = {
       id,
       type: command === "join" ? "join" : "message",
@@ -2331,16 +2658,188 @@ function sendCommandToFigma(command, params = {}, timeoutMs = 3e4) {
       lastActivity: Date.now()
     });
     logger.info(`Sending command to Figma: ${command}`);
-    logger.debug(`Request details: ${JSON.stringify(request)}`);
+    logger.debug(`Request id=${id} command=${command}`);
     ws.send(JSON.stringify(request));
   });
 }
 server.tool(
+  "set_image_fill",
+  "Fill a node with a validated PNG, JPEG, GIF, or WebP image up to 9MB. Remote URLs must resolve only to public HTTP(S) addresses.",
+  {
+    nodeId: z3.string().describe("The ID of the node to fill"),
+    imagePath: z3.string().optional().describe(
+      "Absolute path to a local PNG, JPEG, GIF, or WebP image up to 9MB"
+    ),
+    imageUrl: z3.string().optional().describe(
+      "Public HTTP(S) URL for a PNG, JPEG, GIF, or WebP image up to 9MB; local and private network targets are rejected"
+    ),
+    imageBase64: z3.string().optional().describe(
+      "Base64-encoded PNG, JPEG, GIF, or WebP data up to 9MB, with or without a data URI prefix"
+    ),
+    scaleMode: z3.enum(["FILL", "FIT", "CROP", "TILE"]).optional().describe("How the image fills the node (default: FILL)")
+  },
+  async ({ nodeId, imagePath, imageUrl, imageBase64, scaleMode }) => {
+    try {
+      const sources = [imagePath, imageUrl, imageBase64].filter(
+        (source) => source !== void 0 && source !== ""
+      );
+      if (sources.length !== 1) {
+        throw new Error("Provide exactly one of imagePath, imageUrl or imageBase64");
+      }
+      let imageBytes;
+      if (imagePath) {
+        imageBytes = await readLocalImageFile(imagePath);
+      } else if (imageUrl) {
+        imageBytes = await fetchRemoteImage(imageUrl);
+      } else {
+        imageBytes = decodeAndValidateImageBase64(imageBase64);
+      }
+      const result = await sendCommandToFigma("set_image_fill", {
+        nodeId,
+        imageBase64: Buffer.from(imageBytes).toString("base64"),
+        scaleMode: scaleMode || "FILL"
+      });
+      const typedResult = result;
+      const sizeInfo = typedResult.imageWidth ? ` (${typedResult.imageWidth}x${typedResult.imageHeight})` : "";
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Set image fill of node "${typedResult.name}"${sizeInfo} with scale mode ${scaleMode || "FILL"}, imageHash: ${typedResult.imageHash}`
+          }
+        ]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error setting image fill: ${error instanceof Error ? error.message : String(error)}`
+          }
+        ]
+      };
+    }
+  }
+);
+server.tool(
+  "rename_node",
+  "Rename a node in Figma",
+  {
+    nodeId: z3.string().describe("The ID of the node to rename"),
+    name: z3.string().describe("The new name for the node")
+  },
+  async ({ nodeId, name }) => {
+    try {
+      const result = await sendCommandToFigma("rename_node", { nodeId, name });
+      const typedResult = result;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Renamed node from "${typedResult.previousName}" to "${typedResult.name}"`
+          }
+        ]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error renaming node: ${error instanceof Error ? error.message : String(error)}`
+          }
+        ]
+      };
+    }
+  }
+);
+server.tool(
+  "create_section",
+  "Create a section in Figma to group related content on the canvas",
+  {
+    x: z3.number().describe("X position"),
+    y: z3.number().describe("Y position"),
+    width: z3.number().describe("Width of the section"),
+    height: z3.number().describe("Height of the section"),
+    name: z3.string().optional().describe("Optional name for the section"),
+    pageId: pageIdField.optional().describe(
+      "Optional target page ID. Does not change the visible page."
+    )
+  },
+  async ({ x, y, width, height, name, pageId }) => {
+    try {
+      const result = await sendCommandToFigma("create_section", {
+        x,
+        y,
+        width,
+        height,
+        name: name || "Section",
+        pageId
+      });
+      const typedResult = result;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Created section "${typedResult.name}" with ID: ${typedResult.id}`
+          }
+        ]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error creating section: ${error instanceof Error ? error.message : String(error)}`
+          }
+        ]
+      };
+    }
+  }
+);
+server.tool(
+  "set_parent",
+  "Move a node into a new parent node (e.g. a section, frame or group). Preserves the node's absolute position unless x/y are provided",
+  {
+    nodeId: z3.string().describe("The ID of the node to move"),
+    parentId: z3.string().describe("The ID of the new parent node (must support children, e.g. a section, frame or group)"),
+    x: z3.number().optional().describe("Optional X position relative to the new parent"),
+    y: z3.number().optional().describe("Optional Y position relative to the new parent"),
+    index: z3.number().optional().describe("Optional child index to insert at (default: appended as last child)")
+  },
+  async ({ nodeId, parentId, x, y, index }) => {
+    try {
+      const result = await sendCommandToFigma("set_parent", {
+        nodeId,
+        parentId,
+        x,
+        y,
+        index
+      });
+      const typedResult = result;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Moved node "${typedResult.name}" into "${typedResult.parentName}" at (${typedResult.x}, ${typedResult.y})`
+          }
+        ]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error setting parent: ${error instanceof Error ? error.message : String(error)}`
+          }
+        ]
+      };
+    }
+  }
+);
+server.tool(
   "join_channel",
   "Join a specific channel to communicate with Figma",
-  {
-    channel: z.string().describe("The name of the channel to join").default("")
-  },
+  channelShape,
   async ({ channel }) => {
     try {
       if (!channel) {

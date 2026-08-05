@@ -259,24 +259,6 @@ async function sendProgressUpdate(
 // Show UI
 figma.showUI(__html__, { width: 350, height: 600 });
 
-// Initialize anonymous analytics client_id (persisted via clientStorage)
-(async () => {
-  try {
-    let clientId = await figma.clientStorage.getAsync("analyticsClientId");
-    if (!clientId) {
-      clientId =
-        Date.now().toString(36) +
-        "-" +
-        Math.random().toString(36).slice(2, 10) +
-        Math.random().toString(36).slice(2, 10);
-      await figma.clientStorage.setAsync("analyticsClientId", clientId);
-    }
-    figma.ui.postMessage({ type: "analytics-client-id", clientId });
-  } catch (e) {
-    console.error("analytics init failed:", e);
-  }
-})();
-
 // Plugin commands from UI
 figma.ui.onmessage = async (msg) => {
   switch (msg.type) {
@@ -2766,10 +2748,8 @@ async function setMultipleTextContents(params) {
           };
         }
 
-        // Save original text for the result
+        // Save original text for the result without logging document content.
         const originalText = textNode.characters;
-        console.log(`Original text: "${originalText}"`);
-        console.log(`Will translate to: "${replacement.text}"`);
 
         // Highlight the node before changing text
         let originalFills;
@@ -3011,85 +2991,35 @@ async function getAnnotations(params) {
 
 async function setAnnotation(params) {
   try {
-    console.log("=== setAnnotation Debug Start ===");
-    console.log("Input params:", JSON.stringify(params, null, 2));
+    const { nodeId, labelMarkdown, categoryId, properties } = params || {};
 
-    const { nodeId, annotationId, labelMarkdown, categoryId, properties } =
-      params;
-
-    // Validate required parameters
     if (!nodeId) {
-      console.error("Validation failed: Missing nodeId");
       return { success: false, error: "Missing nodeId" };
     }
-
     if (!labelMarkdown) {
-      console.error("Validation failed: Missing labelMarkdown");
       return { success: false, error: "Missing labelMarkdown" };
     }
 
-    console.log("Attempting to get node:", nodeId);
-    // Get and validate node
     const node = await figma.getNodeByIdAsync(nodeId);
-    console.log("Node lookup result:", {
-      id: nodeId,
-      found: !!node,
-      type: node ? node.type : undefined,
-      name: node ? node.name : undefined,
-      hasAnnotations: node ? "annotations" in node : false,
-    });
-
     if (!node) {
-      console.error("Node lookup failed:", nodeId);
       return { success: false, error: `Node not found: ${nodeId}` };
     }
-
-    // Validate node supports annotations
     if (!("annotations" in node)) {
-      console.error("Node annotation support check failed:", {
-        nodeType: node.type,
-        nodeId: node.id,
-      });
       return {
         success: false,
         error: `Node type ${node.type} does not support annotations`,
       };
     }
 
-    // Create the annotation object
-    const newAnnotation = {
-      labelMarkdown,
-    };
-
-    // Validate and add categoryId if provided
+    const newAnnotation = { labelMarkdown };
     if (categoryId) {
-      console.log("Adding categoryId to annotation:", categoryId);
       newAnnotation.categoryId = categoryId;
     }
-
-    // Validate and add properties if provided
     if (properties && Array.isArray(properties) && properties.length > 0) {
-      console.log(
-        "Adding properties to annotation:",
-        JSON.stringify(properties, null, 2)
-      );
       newAnnotation.properties = properties;
     }
 
-    // Log current annotations before update
-    console.log("Current node annotations:", node.annotations);
-
-    // Overwrite annotations
-    console.log(
-      "Setting new annotation:",
-      JSON.stringify(newAnnotation, null, 2)
-    );
     node.annotations = [newAnnotation];
-
-    // Verify the update
-    console.log("Updated node annotations:", node.annotations);
-    console.log("=== setAnnotation Debug End ===");
-
     return {
       success: true,
       nodeId: node.id,
@@ -3097,12 +3027,6 @@ async function setAnnotation(params) {
       annotations: node.annotations,
     };
   } catch (error) {
-    console.error("=== setAnnotation Error ===");
-    console.error("Error details:", {
-      message: error.message,
-      stack: error.stack,
-      params: JSON.stringify(params, null, 2),
-    });
     return { success: false, error: error.message };
   }
 }
@@ -3199,42 +3123,20 @@ async function findNodesByTypes(node, types, matchingNodes = []) {
   }
 }
 
-// Set multiple annotations with async progress updates
+// Set multiple annotations sequentially without logging annotation content.
 async function setMultipleAnnotations(params) {
-  console.log("=== setMultipleAnnotations Debug Start ===");
-  console.log("Input params:", JSON.stringify(params, null, 2));
-
-  const { nodeId, annotations } = params;
+  const { annotations } = params || {};
 
   if (!annotations || annotations.length === 0) {
-    console.error("Validation failed: No annotations provided");
     return { success: false, error: "No annotations provided" };
   }
-
-  console.log(
-    `Processing ${annotations.length} annotations for node ${nodeId}`
-  );
 
   const results = [];
   let successCount = 0;
   let failureCount = 0;
 
-  // Process annotations sequentially
-  for (let i = 0; i < annotations.length; i++) {
-    const annotation = annotations[i];
-    console.log(
-      `\nProcessing annotation ${i + 1}/${annotations.length}:`,
-      JSON.stringify(annotation, null, 2)
-    );
-
+  for (const annotation of annotations) {
     try {
-      console.log("Calling setAnnotation with params:", {
-        nodeId: annotation.nodeId,
-        labelMarkdown: annotation.labelMarkdown,
-        categoryId: annotation.categoryId,
-        properties: annotation.properties,
-      });
-
       const result = await setAnnotation({
         nodeId: annotation.nodeId,
         labelMarkdown: annotation.labelMarkdown,
@@ -3242,12 +3144,9 @@ async function setMultipleAnnotations(params) {
         properties: annotation.properties,
       });
 
-      console.log("setAnnotation result:", JSON.stringify(result, null, 2));
-
       if (result.success) {
         successCount++;
         results.push({ success: true, nodeId: annotation.nodeId });
-        console.log(`✓ Annotation ${i + 1} applied successfully`);
       } else {
         failureCount++;
         results.push({
@@ -3255,37 +3154,24 @@ async function setMultipleAnnotations(params) {
           nodeId: annotation.nodeId,
           error: result.error,
         });
-        console.error(`✗ Annotation ${i + 1} failed:`, result.error);
       }
     } catch (error) {
       failureCount++;
-      const errorResult = {
+      results.push({
         success: false,
         nodeId: annotation.nodeId,
         error: error.message,
-      };
-      results.push(errorResult);
-      console.error(`✗ Annotation ${i + 1} failed with error:`, error);
-      console.error("Error details:", {
-        message: error.message,
-        stack: error.stack,
       });
     }
   }
 
-  const summary = {
+  return {
     success: successCount > 0,
     annotationsApplied: successCount,
     annotationsFailed: failureCount,
     totalAnnotations: annotations.length,
-    results: results,
+    results,
   };
-
-  console.log("\n=== setMultipleAnnotations Summary ===");
-  console.log(JSON.stringify(summary, null, 2));
-  console.log("=== setMultipleAnnotations Debug End ===");
-
-  return summary;
 }
 
 async function deleteMultipleNodes(params) {
@@ -3534,12 +3420,8 @@ async function getInstanceOverrides(instanceNode = null) {
   }
 
   try {
-    console.log(`Getting instance information:`);
-    console.log(sourceInstance);
-
-    // Get component overrides and main component
+    // Get component overrides and main component without logging design payloads.
     const overrides = sourceInstance.overrides || [];
-    console.log(`  Raw Overrides:`, overrides);
 
     // Get main component
     const mainComponent = await sourceInstance.getMainComponentAsync();
@@ -3558,7 +3440,6 @@ async function getInstanceOverrides(instanceNode = null) {
       overridesCount: overrides.length
     };
 
-    console.log("Data to return to MCP server:", returnData);
     figma.notify(`Got component information from "${sourceInstance.name}"`);
 
     return returnData;
@@ -3658,9 +3539,9 @@ async function setInstanceOverrides(targetInstances, sourceResult) {
 
     const { sourceInstance, mainComponent, overrides } = sourceResult;
 
-    console.log(`Processing ${targetInstances.length} instances with ${overrides.length} overrides`);
-    console.log(`Source instance: ${sourceInstance.id}, Main component: ${mainComponent.id}`);
-    console.log(`Overrides:`, overrides);
+    console.log(
+      `Processing ${targetInstances.length} instances with ${overrides.length} overrides`
+    );
 
     // Process all instances
     const results = [];

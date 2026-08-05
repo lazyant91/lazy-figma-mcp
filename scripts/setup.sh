@@ -1,23 +1,32 @@
 #!/bin/bash
+set -euo pipefail
 
-MCP_CONFIG='{
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUN_BIN="$(command -v bun)"
+SERVER_PATH="$PROJECT_ROOT/dist/server.js"
+
+cd "$PROJECT_ROOT"
+bun install --frozen-lockfile
+bun run build
+
+MCP_CONFIG=$(cat <<JSON
+{
   "mcpServers": {
     "TalkToFigma": {
-      "command": "bunx",
+      "command": "$BUN_BIN",
       "args": [
-        "cursor-talk-to-figma-mcp@latest"
+        "run",
+        "$SERVER_PATH"
       ]
     }
   }
-}'
+}
+JSON
+)
 
-bun install
-
-# Cursor: write .cursor/mcp.json
 mkdir -p .cursor
-echo "$MCP_CONFIG" > .cursor/mcp.json
-echo "✓ Cursor MCP config written to .cursor/mcp.json"
+printf '%s\n' "$MCP_CONFIG" > .cursor/mcp.json
+printf '%s\n' "$MCP_CONFIG" > .mcp.json
 
-# Claude Code: write .mcp.json in project root
-echo "$MCP_CONFIG" > .mcp.json
-echo "✓ Claude Code MCP config written to .mcp.json"
+echo "✓ Local MCP server built and configured"
+echo "  Server: $SERVER_PATH"
