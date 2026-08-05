@@ -163,16 +163,24 @@ export async function ensureManagedRelayStopped(
     }
     const health = await readHealth(expectedPort);
     const portIsOccupied = await portAcceptsConnections(expectedPort);
-    if (portIsOccupied && !health) {
+    if (!portIsOccupied) {
+      await store.removeStateIfOwned(current.instanceNonce);
+      await waitUntil(
+        async () => (await store.readState()) === null,
+        1_000,
+        "Owned stale relay state remained after listener shutdown."
+      );
+      return;
+    }
+    if (!health) {
       throw new AggregateError(
         [gracefulError, verificationError].filter(Boolean),
         "The isolated port is occupied without verifiable relay health."
       );
     }
     if (
-      health &&
-      (health.service !== RELAY_SERVICE_ID ||
-        health.instanceNonce !== current.instanceNonce)
+      health.service !== RELAY_SERVICE_ID ||
+      health.instanceNonce !== current.instanceNonce
     ) {
       throw new AggregateError(
         [gracefulError, verificationError],
