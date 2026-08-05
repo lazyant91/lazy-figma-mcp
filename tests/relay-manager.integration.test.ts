@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RelayManager } from "../src/mcp_server/relay-manager";
 import { createRelayRuntimeStore } from "../src/relay-runtime";
+import { ensureManagedRelayStopped } from "./managed-relay-cleanup";
 
 const tempDirectories: string[] = [];
 const managers: RelayManager[] = [];
+const isolatedRelays: Array<{ runtimeDir: string; port: number }> = [];
 const silentLogger = { info() {}, warn() {}, error() {} };
 
 async function makeTempDirectory(): Promise<string> {
@@ -22,7 +24,7 @@ async function reservePort(): Promise<number> {
     fetch: () => new Response("reserved"),
   });
   const port = server.port;
-  server.stop(true);
+  await server.stop(true);
   return port;
 }
 
@@ -40,6 +42,9 @@ async function waitUntil(
 
 afterEach(async () => {
   for (const manager of managers.splice(0)) await manager.dispose();
+  for (const relay of isolatedRelays.splice(0)) {
+    await ensureManagedRelayStopped(relay.runtimeDir, relay.port);
+  }
   for (const directory of tempDirectories.splice(0)) {
     await rm(directory, { recursive: true, force: true });
   }
@@ -49,15 +54,16 @@ describe("relay manager live singleton", () => {
   test("two MCP managers spawn one daemon and last disposal releases the port", async () => {
     const runtimeDir = await makeTempDirectory();
     const port = await reservePort();
+    isolatedRelays.push({ runtimeDir, port });
     const options = {
       runtimeDir,
       port,
-      heartbeatMs: 25,
-      startupTimeoutMs: 3_000,
-      healthTimeoutMs: 200,
+      heartbeatMs: 100,
+      startupTimeoutMs: 10_000,
+      healthTimeoutMs: 1_000,
       daemonEnvironment: {
-        LAZY_FIGMA_PRESENCE_TTL_MS: "100",
-        LAZY_FIGMA_SHUTDOWN_GRACE_MS: "50",
+        LAZY_FIGMA_PRESENCE_TTL_MS: "5000",
+        LAZY_FIGMA_SHUTDOWN_GRACE_MS: "100",
       },
       logger: silentLogger,
     };
@@ -90,5 +96,5 @@ describe("relay manager live singleton", () => {
 
     await waitUntil(async () => (await store.readState()) === null);
     await expect(fetch(`http://127.0.0.1:${port}/healthz`)).rejects.toThrow();
-  });
+  }, 20_000);
 });

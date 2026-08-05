@@ -8,6 +8,8 @@ interface RelayRuntimeStoreOptions {
     isProcessAlive?: (pid: number) => boolean;
     /** @internal Test hook for deterministic state replacement races. */
     beforeStateRemoval?: () => void | Promise<void>;
+    /** @internal Test hook for deterministic startup lock publication failures. */
+    beforeStartupLockPublish?: () => void | Promise<void>;
 }
 
 type ShutdownReason = "explicit" | "forced" | "last_presence_gone" | "SIGINT" | "SIGTERM" | "test";
@@ -21,7 +23,7 @@ declare function startRelayDaemon(options?: RelayDaemonOptions): Promise<{
     port: number;
     instanceNonce: string;
     finished: Promise<void>;
-    shutdown: (_reason: ShutdownReason) => Promise<void>;
+    shutdown: (reason: ShutdownReason) => Promise<void>;
 }>;
 
 export { type RelayDaemonOptions, startRelayDaemon };

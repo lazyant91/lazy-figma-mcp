@@ -210,4 +210,25 @@ describe("relay per-user runtime state", () => {
       '{"pid":"unknown"}'
     );
   });
+
+  test("does not expose a partial lock when publication is interrupted", async () => {
+    const runtimeDir = await makeTempDirectory();
+    const store = createRelayRuntimeStore({
+      runtimeDir,
+      beforeStartupLockPublish: () => {
+        throw new Error("simulated crash before lock publication");
+      },
+    });
+
+    await expect(
+      store.tryAcquireStartupLock({
+        pid: 100,
+        clientId: "client-a",
+        nonce: "locknonce-a",
+      })
+    ).rejects.toThrow("simulated crash before lock publication");
+    await expect(readFile(store.paths.lockFile, "utf8")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
 });

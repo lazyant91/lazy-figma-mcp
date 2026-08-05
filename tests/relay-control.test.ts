@@ -13,9 +13,21 @@ const clientB = "mcp-client-b";
 const silentLogger = { log() {}, warn() {}, error() {} };
 
 const sockets: WebSocket[] = [];
-const cleanups: Array<() => void> = [];
+const cleanups: Array<() => void | Promise<void>> = [];
 
 type ManagedRelay = ReturnType<typeof startRelayServer>;
+
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 10_000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await Bun.sleep(50);
+  }
+  throw new Error("Timed out waiting for relay lifecycle transition.");
+}
 
 function startManagedRelay(
   managedOverrides: Partial<NonNullable<Parameters<typeof startRelayServer>[0]["managed"]>> = {}
@@ -29,21 +41,16 @@ function startManagedRelay(
     managed: {
       instanceNonce,
       controlToken,
-      presenceTtlMs: 90,
-      reservationTtlMs: 50,
-      shutdownGraceMs: 30,
+      presenceTtlMs: 10_000,
+      reservationTtlMs: 10_000,
+      shutdownGraceMs: 1_000,
+      startupShutdownGraceMs: 10_000,
       onIdleShutdown: () => idleShutdowns.push("idle"),
       onControlShutdown: (reason) => controlShutdowns.push(reason),
       ...managedOverrides,
     },
   });
-  cleanups.push(() => {
-    const managedClose = (relay as ManagedRelay & {
-      close?: (closeActiveConnections?: boolean) => void;
-    }).close;
-    if (managedClose) managedClose(true);
-    else relay.server.stop(true);
-  });
+  cleanups.push(() => relay.close(true));
   return { relay, idleShutdowns, controlShutdowns };
 }
 
@@ -133,9 +140,9 @@ async function registerPlugin(relay: ManagedRelay) {
   return plugin;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
   for (const socket of sockets.splice(0)) socket.terminate();
-  for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
 describe("managed relay control API", () => {
@@ -257,7 +264,7 @@ describe("managed relay control API", () => {
   });
 
   test("expires unused reservations and rejects invalid managed joins", async () => {
-    const { relay } = startManagedRelay({ reservationTtlMs: 25 });
+    const { relay } = startManagedRelay({ reservationTtlMs: 500 });
     await registerPlugin(relay);
     await registerPresence(relay, clientA);
     await registerPresence(relay, clientB);
@@ -275,44 +282,54 @@ describe("managed relay control API", () => {
     );
     expect((await rejection).code).toBe("invalid_lease");
 
-    await Bun.sleep(40);
+    await Bun.sleep(750);
     const afterExpiry = await acquire(relay, clientB);
     expect(afterExpiry.response.status).toBe(200);
     expect(afterExpiry.body.leaseId).not.toBe(reserved.body.leaseId);
-  });
+  }, 15_000);
 
   test("cancels idle shutdown when a new presence arrives during grace", async () => {
     const { relay, idleShutdowns } = startManagedRelay({
-      presenceTtlMs: 200,
-      shutdownGraceMs: 35,
+      presenceTtlMs: 10_000,
+      shutdownGraceMs: 5_000,
     });
     await registerPresence(relay, clientA);
     await requestJson(relay, `/control/presence/${clientA}`, {
       method: "DELETE",
     });
-    await Bun.sleep(10);
     await registerPresence(relay, clientB);
-    await Bun.sleep(45);
+    await Bun.sleep(200);
     expect(idleShutdowns).toEqual([]);
 
     await requestJson(relay, `/control/presence/${clientB}`, {
       method: "DELETE",
     });
-    await Bun.sleep(45);
+    await waitUntil(() => idleShutdowns.length === 1);
     expect(idleShutdowns).toEqual(["idle"]);
-  });
+  }, 15_000);
+
+  test("shuts down a managed relay that never receives presence", async () => {
+    const { idleShutdowns } = startManagedRelay({
+      shutdownGraceMs: 500,
+      startupShutdownGraceMs: 500,
+    });
+
+    await waitUntil(() => idleShutdowns.length === 1);
+
+    expect(idleShutdowns).toEqual(["idle"]);
+  }, 10_000);
 
   test("expires the last presence even while a plugin is connected", async () => {
     const { relay, idleShutdowns } = startManagedRelay({
-      presenceTtlMs: 30,
-      shutdownGraceMs: 20,
+      presenceTtlMs: 500,
+      shutdownGraceMs: 500,
     });
     await registerPlugin(relay);
     await registerPresence(relay, clientA);
 
-    await Bun.sleep(80);
+    await waitUntil(() => idleShutdowns.length === 1);
     expect(idleShutdowns).toEqual(["idle"]);
-  });
+  }, 10_000);
 
   test("allows only the sole live MCP to request non-forced shutdown", async () => {
     const { relay, controlShutdowns } = startManagedRelay();
@@ -335,5 +352,27 @@ describe("managed relay control API", () => {
     expect(accepted.body).toEqual({ status: "shutting_down" });
     await Bun.sleep(10);
     expect(controlShutdowns).toEqual(["explicit"]);
+  });
+
+  test("resolves close only after the listener releases its port", async () => {
+    const relay = startRelayServer({
+      hostname: "127.0.0.1",
+      port: 0,
+      logger: silentLogger,
+    });
+    const port = relay.server.port;
+    const client = await connect(relay);
+
+    const closeResult = relay.close(true);
+    expect(closeResult).toBeInstanceOf(Promise);
+    await closeResult;
+
+    const replacement = Bun.serve({
+      hostname: "127.0.0.1",
+      port,
+      fetch: () => new Response("replacement"),
+    });
+    await replacement.stop(true);
+    client.terminate();
   });
 });

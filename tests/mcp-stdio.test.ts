@@ -4,6 +4,10 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  ensureManagedRelayStopped,
+  waitForPortRelease,
+} from "./managed-relay-cleanup";
 
 const root = resolve(import.meta.dir, "..");
 
@@ -14,23 +18,8 @@ async function reservePort(): Promise<number> {
     fetch: () => new Response("reserved"),
   });
   const port = server.port;
-  server.stop(true);
+  await server.stop(true);
   return port;
-}
-
-async function waitForPortRelease(port: number): Promise<void> {
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    try {
-      await fetch(`http://127.0.0.1:${port}/healthz`, {
-        signal: AbortSignal.timeout(200),
-      });
-      await Bun.sleep(50);
-    } catch {
-      return;
-    }
-  }
-  throw new Error("Isolated relay port was not released.");
 }
 
 function toolJson(result: Awaited<ReturnType<Client["callTool"]>>): any {
@@ -82,14 +71,40 @@ describe("MCP stdio surface", () => {
       );
       expect(prepared).toMatchObject({ status: "plugin_not_connected" });
     } finally {
+      const cleanupErrors: unknown[] = [];
       if (connected) {
-        await client
-          .callTool({ name: "shutdown_relay", arguments: { force: true } })
-          .catch(() => undefined);
+        try {
+          expect(
+            toolJson(
+              await client.callTool({
+                name: "shutdown_relay",
+                arguments: { force: true },
+              })
+            )
+          ).toEqual({ status: "shutting_down" });
+        } catch (error) {
+          cleanupErrors.push(error);
+        }
       }
-      await client.close().catch(() => undefined);
-      await waitForPortRelease(port).catch(() => undefined);
-      await rm(runtimeDir, { recursive: true, force: true });
+      try {
+        await client.close();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+      let relayStopped = false;
+      try {
+        await ensureManagedRelayStopped(runtimeDir, port);
+        await waitForPortRelease(port);
+        relayStopped = true;
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+      if (relayStopped) {
+        await rm(runtimeDir, { recursive: true, force: true });
+      }
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError(cleanupErrors, "MCP stdio cleanup failed.");
+      }
     }
-  }, 20_000);
+  }, 60_000);
 });

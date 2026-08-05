@@ -66,6 +66,7 @@ const DEFAULT_MESSAGE_WINDOW_MS = 10000;
 const DEFAULT_PRESENCE_TTL_MS = 90_000;
 const DEFAULT_RESERVATION_TTL_MS = 15_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
+const DEFAULT_STARTUP_SHUTDOWN_GRACE_MS = 30_000;
 const DEFAULT_PLUGIN_CONFLICT_TTL_MS = 10_000;
 const MAX_CONTROL_BODY_BYTES = 16 * 1024;
 
@@ -75,6 +76,8 @@ export interface ManagedRelayOptions {
   presenceTtlMs?: number;
   reservationTtlMs?: number;
   shutdownGraceMs?: number;
+  /** @internal Allows deterministic tests of orphaned startup cleanup. */
+  startupShutdownGraceMs?: number;
   pluginConflictTtlMs?: number;
   onIdleShutdown(): void | Promise<void>;
   onControlShutdown?(reason: "explicit" | "forced"): void | Promise<void>;
@@ -143,6 +146,16 @@ async function readControlBody(request: Request): Promise<unknown> {
   }
 }
 
+function isAddressInUse(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (("code" in error &&
+      (error as NodeJS.ErrnoException).code === "EADDRINUSE") ||
+      error.message.includes("address already in use") ||
+      error.message.includes("EADDRINUSE"))
+  );
+}
+
 export function startRelayServer(options: RelayServerOptions = {}) {
   const envConfig = getRelayConfig();
   const config: RelayConfig = {
@@ -163,6 +176,8 @@ export function startRelayServer(options: RelayServerOptions = {}) {
     managed?.reservationTtlMs ?? DEFAULT_RESERVATION_TTL_MS;
   const shutdownGraceMs =
     managed?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
+  const startupShutdownGraceMs =
+    managed?.startupShutdownGraceMs ?? DEFAULT_STARTUP_SHUTDOWN_GRACE_MS;
   const pluginConflictTtlMs =
     managed?.pluginConflictTtlMs ?? DEFAULT_PLUGIN_CONFLICT_TTL_MS;
   const activeClients = new Set<ServerWebSocket<RelaySocketData>>();
@@ -174,7 +189,6 @@ export function startRelayServer(options: RelayServerOptions = {}) {
   let activePlugin: ActivePlugin | null = null;
   let activeLease: LeaseState | null = null;
   let pluginConflictUntil = 0;
-  let hadPresence = false;
   let idleShutdownCalled = false;
   let shutdownGraceTimer: ReturnType<typeof setTimeout> | null = null;
   let presenceSweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -192,46 +206,46 @@ export function startRelayServer(options: RelayServerOptions = {}) {
     shutdownGraceTimer = null;
   }
 
-  function scheduleIdleShutdown(): void {
-    if (!managed || !hadPresence || presences.size !== 0 || idleShutdownCalled) {
+  function scheduleIdleShutdown(delayMs = shutdownGraceMs): void {
+    if (
+      !managed ||
+      presences.size !== 0 ||
+      idleShutdownCalled ||
+      shutdownGraceTimer
+    ) {
       return;
     }
-    cancelIdleShutdown();
     shutdownGraceTimer = setTimeout(() => {
       shutdownGraceTimer = null;
       if (presences.size !== 0 || idleShutdownCalled) return;
       idleShutdownCalled = true;
       void managed.onIdleShutdown();
-    }, shutdownGraceMs);
-    shutdownGraceTimer.unref?.();
+    }, delayMs);
   }
 
   function registerPresence(clientId: string): void {
-    hadPresence = true;
     presences.set(clientId, Date.now());
     cancelIdleShutdown();
   }
 
   function deletePresence(clientId: string): boolean {
     const removed = presences.delete(clientId);
-    if (removed && presences.size === 0) scheduleIdleShutdown();
+    if (presences.size === 0) scheduleIdleShutdown();
     return removed;
   }
 
   function sweepPresences(): void {
     const now = Date.now();
-    const startedWithPresence = presences.size > 0;
     for (const [clientId, lastSeenAt] of presences) {
       if (now - lastSeenAt >= presenceTtlMs) presences.delete(clientId);
     }
     getLiveLease(now);
-    if (startedWithPresence && presences.size === 0) scheduleIdleShutdown();
+    if (presences.size === 0) scheduleIdleShutdown();
   }
 
   if (managed) {
     const sweepEveryMs = Math.max(10, Math.min(1_000, presenceTtlMs / 3));
     presenceSweepTimer = setInterval(sweepPresences, sweepEveryMs);
-    presenceSweepTimer.unref?.();
   }
 
   function exceedsMessageRate(ws: ServerWebSocket<RelaySocketData>): boolean {
@@ -705,16 +719,53 @@ export function startRelayServer(options: RelayServerOptions = {}) {
     },
   });
 
+  scheduleIdleShutdown(startupShutdownGraceMs);
+
+  async function waitForListenerRelease(
+    signal: AbortSignal,
+    timeoutMs = 2_000
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() <= deadline) {
+      if (signal.aborted) return;
+      try {
+        const probe = Bun.serve({
+          hostname: config.hostname,
+          port: server.port,
+          fetch: () => new Response("relay shutdown probe"),
+        });
+        await probe.stop(true);
+        return;
+      } catch (error) {
+        if (!isAddressInUse(error)) throw error;
+      }
+      if (signal.aborted) return;
+      await Bun.sleep(10);
+    }
+    throw new Error("Relay listener did not release its port during shutdown.");
+  }
+
   return {
     server,
     config,
-    close(closeActiveConnections = true): void {
+    async close(closeActiveConnections = true): Promise<void> {
       cancelIdleShutdown();
       if (presenceSweepTimer) {
         clearInterval(presenceSweepTimer);
         presenceSweepTimer = null;
       }
-      server.stop(closeActiveConnections);
+      // Bun 1.3.14 on Windows can release an upgraded WebSocket listener while
+      // leaving stop(true) pending. Either completion proves the listener is gone.
+      const probeController = new AbortController();
+      const stopOutcome = server
+        .stop(closeActiveConnections)
+        .then(() => "stop" as const);
+      const probeOutcome = waitForListenerRelease(probeController.signal).then(
+        () => "probe" as const
+      );
+      const winner = await Promise.race([stopOutcome, probeOutcome]);
+      probeController.abort();
+      if (winner === "stop") await probeOutcome;
     },
     getChannelClientCount(channelName: string): number {
       return channels.get(channelName)?.size ?? 0;

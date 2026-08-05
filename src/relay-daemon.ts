@@ -79,7 +79,13 @@ export async function startRelayDaemon(options: RelayDaemonOptions = {}) {
     resolveFinished = resolve;
   });
   let shutdownPromise: Promise<void> | null = null;
-  let shutdownImpl = async (_reason: ShutdownReason): Promise<void> => {};
+  let shutdownImpl: ((reason: ShutdownReason) => Promise<void>) | null = null;
+  let pendingShutdownReason: ShutdownReason | null = null;
+
+  function requestShutdown(reason: ShutdownReason): void | Promise<void> {
+    if (shutdownImpl) return shutdownImpl(reason);
+    pendingShutdownReason ??= reason;
+  }
 
   const relay = startRelayServer({
     hostname: DEFAULT_RELAY_HOST,
@@ -91,8 +97,8 @@ export async function startRelayDaemon(options: RelayDaemonOptions = {}) {
       presenceTtlMs: options.presenceTtlMs,
       reservationTtlMs: options.reservationTtlMs,
       shutdownGraceMs: options.shutdownGraceMs,
-      onIdleShutdown: () => shutdownImpl("last_presence_gone"),
-      onControlShutdown: (reason) => shutdownImpl(reason),
+      onIdleShutdown: () => requestShutdown("last_presence_gone"),
+      onControlShutdown: (reason) => requestShutdown(reason),
     },
   });
 
@@ -108,7 +114,7 @@ export async function startRelayDaemon(options: RelayDaemonOptions = {}) {
   try {
     await runtime.writeState(state);
   } catch (error) {
-    relay.close(true);
+    await relay.close(true);
     throw error;
   }
 
@@ -118,7 +124,7 @@ export async function startRelayDaemon(options: RelayDaemonOptions = {}) {
     if (shutdownPromise) return await shutdownPromise;
     shutdownPromise = (async () => {
       log("INFO", `Relay daemon stopping reason=${reason}`);
-      relay.close(true);
+      await relay.close(true);
       await runtime.removeStateIfOwned(instanceNonce);
       log("INFO", "Relay daemon stopped");
       await logQueue;
@@ -127,11 +133,17 @@ export async function startRelayDaemon(options: RelayDaemonOptions = {}) {
     return await shutdownPromise;
   };
 
+  if (pendingShutdownReason) {
+    const reason = pendingShutdownReason;
+    pendingShutdownReason = null;
+    void shutdownImpl(reason);
+  }
+
   return {
     port: state.port,
     instanceNonce,
     finished,
-    shutdown: shutdownImpl,
+    shutdown: (reason: ShutdownReason) => shutdownImpl!(reason),
   };
 }
 

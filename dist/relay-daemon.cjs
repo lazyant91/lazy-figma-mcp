@@ -379,6 +379,7 @@ function createRelayRuntimeStore(options = {}) {
   const now = options.now ?? Date.now;
   const isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
   const beforeStateRemoval = options.beforeStateRemoval;
+  const beforeStartupLockPublish = options.beforeStartupLockPublish;
   async function ensureDirectory() {
     await (0, import_promises.mkdir)(paths.directory, { recursive: true, mode: 448 });
   }
@@ -485,23 +486,41 @@ function createRelayRuntimeStore(options = {}) {
     }
     await ensureDirectory();
     const record = { ...owner, createdAt: now() };
+    const tempFile = (0, import_node_path.join)(
+      paths.directory,
+      `relay.lock.${process.pid}.${(0, import_node_crypto.randomBytes)(8).toString("hex")}.tmp`
+    );
+    const handle = await (0, import_promises.open)(tempFile, "wx", 384);
     try {
-      const handle = await (0, import_promises.open)(paths.lockFile, "wx", 384);
-      try {
-        await handle.writeFile(`${JSON.stringify(record)}
+      await handle.writeFile(`${JSON.stringify(record)}
 `, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    let published = false;
+    try {
+      await beforeStartupLockPublish?.();
+      try {
+        await (0, import_promises.link)(tempFile, paths.lockFile);
+        published = true;
+      } catch (error) {
+        if (!isExistingFile(error)) throw error;
       }
+    } finally {
+      await (0, import_promises.unlink)(tempFile).catch(async (error) => {
+        if (isMissingFile(error)) return;
+        if (published) await removeLockIfOwned(record);
+        throw error;
+      });
+    }
+    if (published) {
       return {
         acquired: true,
         release: async () => {
           await removeLockIfOwned(record);
         }
       };
-    } catch (error) {
-      if (!isExistingFile(error)) throw error;
     }
     let existing = null;
     try {
@@ -535,6 +554,7 @@ var DEFAULT_MESSAGE_WINDOW_MS = 1e4;
 var DEFAULT_PRESENCE_TTL_MS = 9e4;
 var DEFAULT_RESERVATION_TTL_MS = 15e3;
 var DEFAULT_SHUTDOWN_GRACE_MS = 5e3;
+var DEFAULT_STARTUP_SHUTDOWN_GRACE_MS = 3e4;
 var DEFAULT_PLUGIN_CONFLICT_TTL_MS = 1e4;
 var MAX_CONTROL_BODY_BYTES = 16 * 1024;
 function sendJson(ws, value) {
@@ -573,6 +593,9 @@ async function readControlBody(request) {
     throw new Error("Control request body must be valid JSON.");
   }
 }
+function isAddressInUse(error) {
+  return error instanceof Error && ("code" in error && error.code === "EADDRINUSE" || error.message.includes("address already in use") || error.message.includes("EADDRINUSE"));
+}
 function startRelayServer(options = {}) {
   const envConfig = getRelayConfig();
   const config = {
@@ -589,6 +612,7 @@ function startRelayServer(options = {}) {
   const presenceTtlMs = managed?.presenceTtlMs ?? DEFAULT_PRESENCE_TTL_MS;
   const reservationTtlMs = managed?.reservationTtlMs ?? DEFAULT_RESERVATION_TTL_MS;
   const shutdownGraceMs = managed?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
+  const startupShutdownGraceMs = managed?.startupShutdownGraceMs ?? DEFAULT_STARTUP_SHUTDOWN_GRACE_MS;
   const pluginConflictTtlMs = managed?.pluginConflictTtlMs ?? DEFAULT_PLUGIN_CONFLICT_TTL_MS;
   const activeClients = /* @__PURE__ */ new Set();
   const channels = /* @__PURE__ */ new Map();
@@ -596,7 +620,6 @@ function startRelayServer(options = {}) {
   let activePlugin = null;
   let activeLease = null;
   let pluginConflictUntil = 0;
-  let hadPresence = false;
   let idleShutdownCalled = false;
   let shutdownGraceTimer = null;
   let presenceSweepTimer = null;
@@ -611,42 +634,37 @@ function startRelayServer(options = {}) {
     clearTimeout(shutdownGraceTimer);
     shutdownGraceTimer = null;
   }
-  function scheduleIdleShutdown() {
-    if (!managed || !hadPresence || presences.size !== 0 || idleShutdownCalled) {
+  function scheduleIdleShutdown(delayMs = shutdownGraceMs) {
+    if (!managed || presences.size !== 0 || idleShutdownCalled || shutdownGraceTimer) {
       return;
     }
-    cancelIdleShutdown();
     shutdownGraceTimer = setTimeout(() => {
       shutdownGraceTimer = null;
       if (presences.size !== 0 || idleShutdownCalled) return;
       idleShutdownCalled = true;
       void managed.onIdleShutdown();
-    }, shutdownGraceMs);
-    shutdownGraceTimer.unref?.();
+    }, delayMs);
   }
   function registerPresence(clientId) {
-    hadPresence = true;
     presences.set(clientId, Date.now());
     cancelIdleShutdown();
   }
   function deletePresence(clientId) {
     const removed = presences.delete(clientId);
-    if (removed && presences.size === 0) scheduleIdleShutdown();
+    if (presences.size === 0) scheduleIdleShutdown();
     return removed;
   }
   function sweepPresences() {
     const now = Date.now();
-    const startedWithPresence = presences.size > 0;
     for (const [clientId, lastSeenAt] of presences) {
       if (now - lastSeenAt >= presenceTtlMs) presences.delete(clientId);
     }
     getLiveLease(now);
-    if (startedWithPresence && presences.size === 0) scheduleIdleShutdown();
+    if (presences.size === 0) scheduleIdleShutdown();
   }
   if (managed) {
     const sweepEveryMs = Math.max(10, Math.min(1e3, presenceTtlMs / 3));
     presenceSweepTimer = setInterval(sweepPresences, sweepEveryMs);
-    presenceSweepTimer.unref?.();
   }
   function exceedsMessageRate(ws) {
     const now = Date.now();
@@ -1061,16 +1079,44 @@ function startRelayServer(options = {}) {
       }
     }
   });
+  scheduleIdleShutdown(startupShutdownGraceMs);
+  async function waitForListenerRelease(signal, timeoutMs = 2e3) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() <= deadline) {
+      if (signal.aborted) return;
+      try {
+        const probe = Bun.serve({
+          hostname: config.hostname,
+          port: server.port,
+          fetch: () => new Response("relay shutdown probe")
+        });
+        await probe.stop(true);
+        return;
+      } catch (error) {
+        if (!isAddressInUse(error)) throw error;
+      }
+      if (signal.aborted) return;
+      await Bun.sleep(10);
+    }
+    throw new Error("Relay listener did not release its port during shutdown.");
+  }
   return {
     server,
     config,
-    close(closeActiveConnections = true) {
+    async close(closeActiveConnections = true) {
       cancelIdleShutdown();
       if (presenceSweepTimer) {
         clearInterval(presenceSweepTimer);
         presenceSweepTimer = null;
       }
-      server.stop(closeActiveConnections);
+      const probeController = new AbortController();
+      const stopOutcome = server.stop(closeActiveConnections).then(() => "stop");
+      const probeOutcome = waitForListenerRelease(probeController.signal).then(
+        () => "probe"
+      );
+      const winner = await Promise.race([stopOutcome, probeOutcome]);
+      probeController.abort();
+      if (winner === "stop") await probeOutcome;
     },
     getChannelClientCount(channelName) {
       return channels.get(channelName)?.size ?? 0;
@@ -1129,8 +1175,12 @@ async function startRelayDaemon(options = {}) {
     resolveFinished = resolve;
   });
   let shutdownPromise = null;
-  let shutdownImpl = async (_reason) => {
-  };
+  let shutdownImpl = null;
+  let pendingShutdownReason = null;
+  function requestShutdown(reason) {
+    if (shutdownImpl) return shutdownImpl(reason);
+    pendingShutdownReason ??= reason;
+  }
   const relay = startRelayServer({
     hostname: DEFAULT_RELAY_HOST,
     port: options.port ?? DEFAULT_RELAY_PORT,
@@ -1141,8 +1191,8 @@ async function startRelayDaemon(options = {}) {
       presenceTtlMs: options.presenceTtlMs,
       reservationTtlMs: options.reservationTtlMs,
       shutdownGraceMs: options.shutdownGraceMs,
-      onIdleShutdown: () => shutdownImpl("last_presence_gone"),
-      onControlShutdown: (reason) => shutdownImpl(reason)
+      onIdleShutdown: () => requestShutdown("last_presence_gone"),
+      onControlShutdown: (reason) => requestShutdown(reason)
     }
   });
   const state = {
@@ -1156,7 +1206,7 @@ async function startRelayDaemon(options = {}) {
   try {
     await runtime.writeState(state);
   } catch (error) {
-    relay.close(true);
+    await relay.close(true);
     throw error;
   }
   log("INFO", `Relay daemon started pid=${process.pid} port=${state.port}`);
@@ -1164,7 +1214,7 @@ async function startRelayDaemon(options = {}) {
     if (shutdownPromise) return await shutdownPromise;
     shutdownPromise = (async () => {
       log("INFO", `Relay daemon stopping reason=${reason}`);
-      relay.close(true);
+      await relay.close(true);
       await runtime.removeStateIfOwned(instanceNonce);
       log("INFO", "Relay daemon stopped");
       await logQueue;
@@ -1172,11 +1222,16 @@ async function startRelayDaemon(options = {}) {
     })();
     return await shutdownPromise;
   };
+  if (pendingShutdownReason) {
+    const reason = pendingShutdownReason;
+    pendingShutdownReason = null;
+    void shutdownImpl(reason);
+  }
   return {
     port: state.port,
     instanceNonce,
     finished,
-    shutdown: shutdownImpl
+    shutdown: (reason) => shutdownImpl(reason)
   };
 }
 async function main() {

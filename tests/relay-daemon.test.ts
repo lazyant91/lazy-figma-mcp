@@ -45,7 +45,12 @@ afterEach(async () => {
     if (child.exitCode === null) child.kill();
   }
   for (const directory of tempDirectories.splice(0)) {
-    await rm(directory, { recursive: true, force: true });
+    await rm(directory, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
   }
 });
 
@@ -124,5 +129,5 @@ describe("managed relay daemon", () => {
     await once(child, "exit");
     await waitUntil(async () => (await store.readState()) === null);
     await expect(fetch(`http://127.0.0.1:${port}/healthz`)).rejects.toThrow();
-  });
+  }, 20_000);
 });

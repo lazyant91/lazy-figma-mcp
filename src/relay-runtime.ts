@@ -60,6 +60,8 @@ export interface RelayRuntimeStoreOptions {
   isProcessAlive?: (pid: number) => boolean;
   /** @internal Test hook for deterministic state replacement races. */
   beforeStateRemoval?: () => void | Promise<void>;
+  /** @internal Test hook for deterministic startup lock publication failures. */
+  beforeStartupLockPublish?: () => void | Promise<void>;
 }
 
 const STARTUP_LOCK_STALE_MS = 5_000;
@@ -210,6 +212,7 @@ export function createRelayRuntimeStore(
   const now = options.now ?? Date.now;
   const isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
   const beforeStateRemoval = options.beforeStateRemoval;
+  const beforeStartupLockPublish = options.beforeStartupLockPublish;
 
   async function ensureDirectory(): Promise<void> {
     await mkdir(paths.directory, { recursive: true, mode: 0o700 });
@@ -331,22 +334,42 @@ export function createRelayRuntimeStore(
     }
     await ensureDirectory();
     const record: StartupLockRecord = { ...owner, createdAt: now() };
+    const tempFile = join(
+      paths.directory,
+      `relay.lock.${process.pid}.${randomBytes(8).toString("hex")}.tmp`
+    );
+    const handle = await open(tempFile, "wx", 0o600);
     try {
-      const handle = await open(paths.lockFile, "wx", 0o600);
+      await handle.writeFile(`${JSON.stringify(record)}\n`, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+
+    let published = false;
+    try {
+      await beforeStartupLockPublish?.();
       try {
-        await handle.writeFile(`${JSON.stringify(record)}\n`, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
+        await link(tempFile, paths.lockFile);
+        published = true;
+      } catch (error) {
+        if (!isExistingFile(error)) throw error;
       }
+    } finally {
+      await unlink(tempFile).catch(async (error) => {
+        if (isMissingFile(error)) return;
+        if (published) await removeLockIfOwned(record);
+        throw error;
+      });
+    }
+
+    if (published) {
       return {
         acquired: true,
         release: async () => {
           await removeLockIfOwned(record);
         },
       };
-    } catch (error) {
-      if (!isExistingFile(error)) throw error;
     }
 
     let existing: StartupLockRecord | null = null;

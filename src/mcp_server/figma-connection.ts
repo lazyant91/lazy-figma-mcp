@@ -76,7 +76,7 @@ export class FigmaConnection {
       handshakeTimeout: this.connectTimeoutMs,
     });
     this.socket = socket;
-    socket.on("message", (raw) => this.handleMessage(raw));
+    socket.on("message", (raw) => this.handleMessage(raw, socket));
     socket.on("close", () => this.handleClose(socket));
     socket.on("error", (error) => {
       this.logger.warn(`Figma relay socket error: ${error.message}`);
@@ -183,7 +183,8 @@ export class FigmaConnection {
     await this.releaseCurrentLease();
   }
 
-  private handleMessage(raw: WebSocket.RawData): void {
+  private handleMessage(raw: WebSocket.RawData, socket: WebSocket): void {
+    if (this.socket !== socket) return;
     let envelope: any;
     try {
       envelope = JSON.parse(raw.toString());

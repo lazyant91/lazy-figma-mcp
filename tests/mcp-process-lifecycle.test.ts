@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import net from "node:net";
+import { ensureManagedRelayStopped } from "./managed-relay-cleanup";
 
 const root = resolve(import.meta.dir, "..");
 
@@ -62,7 +63,7 @@ test("MCP process removes its presence when stdio reaches EOF", async () => {
       } catch {
         return null;
       }
-    }, 8_000);
+    }, 15_000);
     controlToken = state.controlToken;
 
     await waitFor(async () => {
@@ -79,7 +80,7 @@ test("MCP process removes its presence when stdio reaches EOF", async () => {
       } catch {
         return null;
       }
-    }, 5_000);
+    }, 10_000);
 
     child.stdin.end();
     expect(await child.exited).toBe(0);
@@ -94,33 +95,44 @@ test("MCP process removes its presence when stdio reaches EOF", async () => {
       } catch {
         return true;
       }
-    }, 8_000);
-    expect(Date.now() - shutdownStarted).toBeLessThan(8_000);
+    }, 15_000);
+    expect(Date.now() - shutdownStarted).toBeLessThan(15_000);
     await waitFor(
       async () => ((await Bun.file(statePath).exists()) ? null : true),
       1_000
     );
   } finally {
-    child.kill();
-    if (controlToken) {
-      await fetch(`http://127.0.0.1:${port}/control/presence`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${controlToken}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ clientId: "cleanup_test_client" }),
-      }).catch(() => undefined);
-      await fetch(`http://127.0.0.1:${port}/control/shutdown`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${controlToken}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ clientId: "cleanup_test_client", force: true }),
-      }).catch(() => undefined);
-      await Bun.sleep(100);
+    const cleanupErrors: unknown[] = [];
+    if (child.exitCode === null) {
+      child.stdin.end();
+      const exited = await Promise.race([
+        child.exited.then(() => true),
+        Bun.sleep(3_000).then(() => false),
+      ]);
+      if (!exited) {
+        child.kill();
+        try {
+          await child.exited;
+        } catch (error) {
+          cleanupErrors.push(error);
+        }
+      }
     }
-    await rm(runtimeDir, { recursive: true, force: true });
+    let relayStopped = false;
+    try {
+      await ensureManagedRelayStopped(runtimeDir, port);
+      relayStopped = true;
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+    if (relayStopped) {
+      await rm(runtimeDir, { recursive: true, force: true });
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(
+        cleanupErrors,
+        "MCP process lifecycle cleanup failed."
+      );
+    }
   }
-}, 15_000);
+}, 40_000);

@@ -217,4 +217,36 @@ describe("managed Figma data connection", () => {
     await connection.disconnect();
     expect(released).toEqual(["current_lease_123456"]);
   });
+
+  test("ignores a delayed message from an obsolete socket generation", () => {
+    const connection = new FigmaConnection({
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    const staleSocket = { readyState: WebSocket.CLOSED } as WebSocket;
+    const currentSocket = { readyState: WebSocket.OPEN } as WebSocket;
+    const internal = connection as any;
+    let rejected = false;
+    const timeout = setTimeout(() => undefined, 10_000);
+    timeout.unref?.();
+    internal.socket = currentSocket;
+    internal.pending.set("pending-request", {
+      resolve() {},
+      reject() {
+        rejected = true;
+      },
+      timeout,
+    });
+
+    internal.handleMessage(
+      Buffer.from(
+        JSON.stringify({ type: "error", code: "plugin_disconnected" })
+      ),
+      staleSocket
+    );
+
+    expect(rejected).toBe(false);
+    expect(internal.pending.has("pending-request")).toBe(true);
+    clearTimeout(timeout);
+    internal.pending.clear();
+  });
 });

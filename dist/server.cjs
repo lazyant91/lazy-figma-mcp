@@ -286,7 +286,7 @@ var FigmaConnection = class {
       handshakeTimeout: this.connectTimeoutMs
     });
     this.socket = socket;
-    socket.on("message", (raw) => this.handleMessage(raw));
+    socket.on("message", (raw) => this.handleMessage(raw, socket));
     socket.on("close", () => this.handleClose(socket));
     socket.on("error", (error) => {
       this.logger.warn(`Figma relay socket error: ${error.message}`);
@@ -378,7 +378,8 @@ var FigmaConnection = class {
     }
     await this.releaseCurrentLease();
   }
-  handleMessage(raw) {
+  handleMessage(raw, socket) {
+    if (this.socket !== socket) return;
     let envelope;
     try {
       envelope = JSON.parse(raw.toString());
@@ -778,6 +779,7 @@ function createRelayRuntimeStore(options = {}) {
   const now = options.now ?? Date.now;
   const isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
   const beforeStateRemoval = options.beforeStateRemoval;
+  const beforeStartupLockPublish = options.beforeStartupLockPublish;
   async function ensureDirectory() {
     await (0, import_promises3.mkdir)(paths.directory, { recursive: true, mode: 448 });
   }
@@ -884,23 +886,41 @@ function createRelayRuntimeStore(options = {}) {
     }
     await ensureDirectory();
     const record = { ...owner, createdAt: now() };
+    const tempFile = (0, import_node_path2.join)(
+      paths.directory,
+      `relay.lock.${process.pid}.${(0, import_node_crypto2.randomBytes)(8).toString("hex")}.tmp`
+    );
+    const handle = await (0, import_promises3.open)(tempFile, "wx", 384);
     try {
-      const handle = await (0, import_promises3.open)(paths.lockFile, "wx", 384);
-      try {
-        await handle.writeFile(`${JSON.stringify(record)}
+      await handle.writeFile(`${JSON.stringify(record)}
 `, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    let published = false;
+    try {
+      await beforeStartupLockPublish?.();
+      try {
+        await (0, import_promises3.link)(tempFile, paths.lockFile);
+        published = true;
+      } catch (error) {
+        if (!isExistingFile(error)) throw error;
       }
+    } finally {
+      await (0, import_promises3.unlink)(tempFile).catch(async (error) => {
+        if (isMissingFile(error)) return;
+        if (published) await removeLockIfOwned(record);
+        throw error;
+      });
+    }
+    if (published) {
       return {
         acquired: true,
         release: async () => {
           await removeLockIfOwned(record);
         }
       };
-    } catch (error) {
-      if (!isExistingFile(error)) throw error;
     }
     let existing = null;
     try {
@@ -970,8 +990,9 @@ var RelayManager = class {
   ensureInFlight = null;
   bootstrapPromise = null;
   heartbeatTimer = null;
+  heartbeatInFlight = null;
   verifiedState = null;
-  presenceRegistered = false;
+  presenceInstanceNonce = null;
   disposed = false;
   lifecycleGeneration = 0;
   constructor(options = {}) {
@@ -1057,11 +1078,16 @@ var RelayManager = class {
     this.stopHeartbeat();
     const state = this.verifiedState;
     this.verifiedState = null;
-    this.presenceRegistered = false;
+    this.presenceInstanceNonce = null;
+    const heartbeat = this.heartbeatInFlight;
+    if (heartbeat) await heartbeat;
     if (state) await this.removePresence(state);
   }
   async ensureReadyInternal(timeoutMs, generation) {
     const initial = await this.classifyRelay();
+    if (!this.isActiveGeneration(generation)) {
+      return this.disposedDuringBootstrapResult();
+    }
     if (initial.result.code === "ready" && initial.state) {
       return await this.activate(initial.state, generation);
     }
@@ -1076,17 +1102,27 @@ var RelayManager = class {
       return initial.result;
     }
     const lockNonce = randomId("lock");
+    if (!this.isActiveGeneration(generation)) {
+      return this.disposedDuringBootstrapResult();
+    }
     const lock = await this.runtime.tryAcquireStartupLock({
       pid: process.pid,
       clientId: this.clientId,
       nonce: lockNonce
     });
     const deadline = Date.now() + timeoutMs;
+    if (!this.isActiveGeneration(generation)) {
+      if (lock.acquired) await lock.release();
+      return this.disposedDuringBootstrapResult();
+    }
     if (!lock.acquired) {
       return await this.waitForReady(deadline, generation);
     }
     try {
       const afterLock = await this.classifyRelay();
+      if (!this.isActiveGeneration(generation)) {
+        return this.disposedDuringBootstrapResult();
+      }
       if (afterLock.result.code === "ready" && afterLock.state) {
         return await this.activate(afterLock.state, generation);
       }
@@ -1100,6 +1136,9 @@ var RelayManager = class {
       if (afterLock.result.code !== "not_running") {
         return afterLock.result;
       }
+      if (!this.isActiveGeneration(generation)) {
+        return this.disposedDuringBootstrapResult();
+      }
       try {
         await this.spawnDaemonImpl({
           daemonPath: this.daemonPath,
@@ -1107,6 +1146,9 @@ var RelayManager = class {
           port: this.port,
           environment: this.daemonEnvironment
         });
+        if (!this.isActiveGeneration(generation)) {
+          return this.disposedDuringBootstrapResult();
+        }
       } catch (error) {
         this.logger.warn(
           `Could not start managed relay daemon: ${error instanceof Error ? error.message : String(error)}`
@@ -1129,7 +1171,13 @@ var RelayManager = class {
       protocolVersion: null
     };
     while (Date.now() <= deadline) {
+      if (!this.isActiveGeneration(generation)) {
+        return this.disposedDuringBootstrapResult();
+      }
       const classification = await this.classifyRelay();
+      if (!this.isActiveGeneration(generation)) {
+        return this.disposedDuringBootstrapResult();
+      }
       lastResult = classification.result;
       if (lastResult.code === "ready" && classification.state) {
         return await this.activate(classification.state, generation);
@@ -1157,14 +1205,14 @@ var RelayManager = class {
     if (!this.isActiveGeneration(generation)) {
       return this.disposedDuringBootstrapResult();
     }
-    if (!this.presenceRegistered) {
+    if (this.presenceInstanceNonce !== state.instanceNonce) {
       await this.sendPresence(state);
       if (!this.isActiveGeneration(generation)) {
         await this.removePresence(state);
         return this.disposedDuringBootstrapResult();
       }
       this.verifiedState = state;
-      this.presenceRegistered = true;
+      this.presenceInstanceNonce = state.instanceNonce;
       this.startHeartbeat(generation);
     } else {
       this.verifiedState = state;
@@ -1184,9 +1232,22 @@ var RelayManager = class {
         this.stopHeartbeat();
         return;
       }
-      void this.refreshPresence(state, generation);
+      if (this.heartbeatInFlight) return;
+      const pending = this.refreshPresence(state, generation);
+      this.heartbeatInFlight = pending;
+      void pending.then(
+        () => {
+          if (this.heartbeatInFlight === pending) {
+            this.heartbeatInFlight = null;
+          }
+        },
+        () => {
+          if (this.heartbeatInFlight === pending) {
+            this.heartbeatInFlight = null;
+          }
+        }
+      );
     }, this.heartbeatMs);
-    this.heartbeatTimer.unref?.();
   }
   stopHeartbeat() {
     if (!this.heartbeatTimer) return;
@@ -1205,9 +1266,13 @@ var RelayManager = class {
       await this.sendPresence(state);
       if (!this.isActiveGeneration(generation)) {
         await this.removePresence(state);
+      } else if (this.verifiedState?.instanceNonce === state.instanceNonce) {
+        this.presenceInstanceNonce = state.instanceNonce;
       }
     } catch (error) {
-      this.presenceRegistered = false;
+      if (this.presenceInstanceNonce === state.instanceNonce) {
+        this.presenceInstanceNonce = null;
+      }
       this.logger.warn(
         `Relay presence heartbeat failed: ${error instanceof Error ? error.message : String(error)}`
       );
@@ -1395,7 +1460,7 @@ var RelayManager = class {
     return JSON.parse(response.body);
   }
   requireVerifiedState() {
-    if (!this.verifiedState || !this.presenceRegistered) {
+    if (!this.verifiedState || this.presenceInstanceNonce !== this.verifiedState.instanceNonce) {
       throw new Error("Managed relay is not ready for this MCP.");
     }
     return this.verifiedState;
