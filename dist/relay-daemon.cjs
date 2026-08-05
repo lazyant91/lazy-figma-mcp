@@ -501,13 +501,6 @@ function createRelayRuntimeStore(options = {}) {
     try {
       existing = await readLock();
     } catch {
-      if (allowStaleReclaim) {
-        const metadata = await (0, import_promises.stat)(paths.lockFile).catch(() => null);
-        if (metadata && now() - metadata.mtimeMs >= STARTUP_LOCK_STALE_MS) {
-          await (0, import_promises.unlink)(paths.lockFile).catch(() => void 0);
-          return await tryAcquireStartupLock(owner, false);
-        }
-      }
       return { acquired: false, owner: null };
     }
     if (allowStaleReclaim && existing && now() - existing.createdAt >= STARTUP_LOCK_STALE_MS && !isProcessAlive(existing.pid)) {

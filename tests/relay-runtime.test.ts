@@ -188,4 +188,26 @@ describe("relay per-user runtime state", () => {
       nonce: "locknonce-b",
     });
   });
+
+  test("never reclaims a malformed startup lock without a verifiable dead PID", async () => {
+    const runtimeDir = await makeTempDirectory();
+    const store = createRelayRuntimeStore({
+      runtimeDir,
+      now: () => Date.now() + 10_000,
+      isProcessAlive: () => false,
+    });
+    await store.ensureDirectory();
+    await writeFile(store.paths.lockFile, '{"pid":"unknown"}', "utf8");
+
+    const result = await store.tryAcquireStartupLock({
+      pid: 200,
+      clientId: "client-b",
+      nonce: "locknonce-b",
+    });
+
+    expect(result).toEqual({ acquired: false, owner: null });
+    expect(await readFile(store.paths.lockFile, "utf8")).toBe(
+      '{"pid":"unknown"}'
+    );
+  });
 });

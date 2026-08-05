@@ -5,7 +5,6 @@ import {
   open,
   readFile,
   rename,
-  stat,
   unlink,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -354,13 +353,6 @@ export function createRelayRuntimeStore(
     try {
       existing = await readLock();
     } catch {
-      if (allowStaleReclaim) {
-        const metadata = await stat(paths.lockFile).catch(() => null);
-        if (metadata && now() - metadata.mtimeMs >= STARTUP_LOCK_STALE_MS) {
-          await unlink(paths.lockFile).catch(() => undefined);
-          return await tryAcquireStartupLock(owner, false);
-        }
-      }
       return { acquired: false, owner: null };
     }
 

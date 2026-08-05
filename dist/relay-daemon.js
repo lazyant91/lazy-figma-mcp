@@ -243,7 +243,6 @@ import {
   open,
   readFile,
   rename,
-  stat,
   unlink
 } from "fs/promises";
 import { tmpdir } from "os";
@@ -487,13 +486,6 @@ function createRelayRuntimeStore(options = {}) {
     try {
       existing = await readLock();
     } catch {
-      if (allowStaleReclaim) {
-        const metadata = await stat(paths.lockFile).catch(() => null);
-        if (metadata && now() - metadata.mtimeMs >= STARTUP_LOCK_STALE_MS) {
-          await unlink(paths.lockFile).catch(() => void 0);
-          return await tryAcquireStartupLock(owner, false);
-        }
-      }
       return { acquired: false, owner: null };
     }
     if (allowStaleReclaim && existing && now() - existing.createdAt >= STARTUP_LOCK_STALE_MS && !isProcessAlive(existing.pid)) {
