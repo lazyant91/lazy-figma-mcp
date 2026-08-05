@@ -169,6 +169,7 @@ export class RelayManager {
   private verifiedState: RelayRuntimeState | null = null;
   private presenceRegistered = false;
   private disposed = false;
+  private lifecycleGeneration = 0;
 
   constructor(options: RelayManagerOptions = {}) {
     this.port = options.port ?? DEFAULT_RELAY_PORT;
@@ -195,7 +196,8 @@ export class RelayManager {
   ensureReady(timeoutMs = this.startupTimeoutMs): Promise<RelayEnsureResult> {
     if (this.ensureInFlight) return this.ensureInFlight;
     this.disposed = false;
-    const pending = this.ensureReadyInternal(timeoutMs);
+    const generation = this.lifecycleGeneration;
+    const pending = this.ensureReadyInternal(timeoutMs, generation);
     this.ensureInFlight = pending;
     const clearInFlight = () => {
       if (this.ensureInFlight === pending) this.ensureInFlight = null;
@@ -267,25 +269,22 @@ export class RelayManager {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.lifecycleGeneration += 1;
+    this.bootstrapPromise = null;
     this.stopHeartbeat();
     const state = this.verifiedState;
-    this.presenceRegistered = false;
-    if (state) {
-      await this.controlRequest(
-        state,
-        `/control/presence/${encodeURIComponent(this.clientId)}`,
-        { method: "DELETE" }
-      ).catch(() => undefined);
-    }
     this.verifiedState = null;
+    this.presenceRegistered = false;
+    if (state) await this.removePresence(state);
   }
 
   private async ensureReadyInternal(
-    timeoutMs: number
+    timeoutMs: number,
+    generation: number
   ): Promise<RelayEnsureResult> {
     const initial = await this.classifyRelay();
     if (initial.result.code === "ready" && initial.state) {
-      return await this.activate(initial.state);
+      return await this.activate(initial.state, generation);
     }
     if (initial.result.code === "ready") {
       return {
@@ -307,13 +306,13 @@ export class RelayManager {
     const deadline = Date.now() + timeoutMs;
 
     if (!lock.acquired) {
-      return await this.waitForReady(deadline);
+      return await this.waitForReady(deadline, generation);
     }
 
     try {
       const afterLock = await this.classifyRelay();
       if (afterLock.result.code === "ready" && afterLock.state) {
-        return await this.activate(afterLock.state);
+        return await this.activate(afterLock.state, generation);
       }
       if (afterLock.result.code === "ready") {
         return {
@@ -344,13 +343,16 @@ export class RelayManager {
           message: "Managed relay daemon could not be started.",
         };
       }
-      return await this.waitForReady(deadline);
+      return await this.waitForReady(deadline, generation);
     } finally {
       await lock.release();
     }
   }
 
-  private async waitForReady(deadline: number): Promise<RelayEnsureResult> {
+  private async waitForReady(
+    deadline: number,
+    generation: number
+  ): Promise<RelayEnsureResult> {
     let lastResult: RelayInspectResult = {
       code: "not_running",
       running: false,
@@ -360,7 +362,7 @@ export class RelayManager {
       const classification = await this.classifyRelay();
       lastResult = classification.result;
       if (lastResult.code === "ready" && classification.state) {
-        return await this.activate(classification.state);
+        return await this.activate(classification.state, generation);
       }
       if (lastResult.code === "ready") {
         return {
@@ -385,12 +387,24 @@ export class RelayManager {
     };
   }
 
-  private async activate(state: RelayRuntimeState): Promise<RelayEnsureResult> {
-    this.verifiedState = state;
+  private async activate(
+    state: RelayRuntimeState,
+    generation: number
+  ): Promise<RelayEnsureResult> {
+    if (!this.isActiveGeneration(generation)) {
+      return this.disposedDuringBootstrapResult();
+    }
     if (!this.presenceRegistered) {
       await this.sendPresence(state);
+      if (!this.isActiveGeneration(generation)) {
+        await this.removePresence(state);
+        return this.disposedDuringBootstrapResult();
+      }
+      this.verifiedState = state;
       this.presenceRegistered = true;
-      this.startHeartbeat();
+      this.startHeartbeat(generation);
+    } else {
+      this.verifiedState = state;
     }
     return {
       code: "ready",
@@ -400,19 +414,15 @@ export class RelayManager {
     };
   }
 
-  private startHeartbeat(): void {
+  private startHeartbeat(generation: number): void {
     if (this.heartbeatTimer) return;
     this.heartbeatTimer = setInterval(() => {
       const state = this.verifiedState;
-      if (!state) return;
-      void this.sendPresence(state).catch((error) => {
-        this.presenceRegistered = false;
-        this.logger.warn(
-          `Relay presence heartbeat failed: ${
-            error instanceof Error ? error.message : String(error)
-          }`
-        );
-      });
+      if (!state || !this.isActiveGeneration(generation)) {
+        this.stopHeartbeat();
+        return;
+      }
+      void this.refreshPresence(state, generation);
     }, this.heartbeatMs);
     this.heartbeatTimer.unref?.();
   }
@@ -429,6 +439,45 @@ export class RelayManager {
       body: JSON.stringify({ clientId: this.clientId }),
     });
     if (!response.ok) throw new Error("Relay rejected MCP presence.");
+  }
+
+  private async refreshPresence(
+    state: RelayRuntimeState,
+    generation: number
+  ): Promise<void> {
+    try {
+      await this.sendPresence(state);
+      if (!this.isActiveGeneration(generation)) {
+        await this.removePresence(state);
+      }
+    } catch (error) {
+      this.presenceRegistered = false;
+      this.logger.warn(
+        `Relay presence heartbeat failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    }
+  }
+
+  private async removePresence(state: RelayRuntimeState): Promise<void> {
+    await this.controlRequest(
+      state,
+      `/control/presence/${encodeURIComponent(this.clientId)}`,
+      { method: "DELETE" }
+    ).catch(() => undefined);
+  }
+
+  private isActiveGeneration(generation: number): boolean {
+    return !this.disposed && generation === this.lifecycleGeneration;
+  }
+
+  private disposedDuringBootstrapResult(): RelayEnsureResult {
+    return {
+      code: "relay_unhealthy",
+      running: true,
+      message: "MCP relay manager was disposed during bootstrap.",
+    };
   }
 
   private async classifyRelay(): Promise<RelayClassification> {
@@ -537,7 +586,6 @@ export class RelayManager {
           },
         };
       }
-      this.verifiedState = state;
       return {
         state,
         result: {

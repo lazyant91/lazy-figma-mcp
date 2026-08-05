@@ -271,4 +271,78 @@ describe("MCP relay manager", () => {
     await expect(manager.ensureReady()).resolves.toMatchObject({ code: "ready" });
     await expect(manager.acquire()).rejects.toThrow(/timed out/i);
   }, 1_000);
+
+  test("does not reactivate presence when disposal wins an in-flight bootstrap", async () => {
+    const runtimeDir = await makeTempDirectory();
+    const port = await reservePort();
+    await createRelayRuntimeStore({ runtimeDir }).writeState({
+      protocolVersion: 2,
+      pid: process.pid,
+      port,
+      instanceNonce,
+      controlToken,
+      startedAt: "2026-08-06T00:00:00.000Z",
+    });
+    let presence = false;
+    let releasePresence!: () => void;
+    let markPresenceStarted!: () => void;
+    const presenceGate = new Promise<void>((resolve) => {
+      releasePresence = resolve;
+    });
+    const presenceStarted = new Promise<void>((resolve) => {
+      markPresenceStarted = resolve;
+    });
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/healthz") {
+        return Response.json({
+          service: RELAY_SERVICE_ID,
+          protocolVersion: 2,
+          instanceNonce,
+          ready: true,
+        });
+      }
+      if (path === "/control/status") {
+        return Response.json({
+          running: true,
+          protocolVersion: 2,
+          presenceCount: presence ? 1 : 0,
+          pluginConnected: false,
+          pluginConflict: false,
+          leaseActive: false,
+        });
+      }
+      if (path === "/control/presence" && init?.method === "POST") {
+        markPresenceStarted();
+        await presenceGate;
+        presence = true;
+        return Response.json({ status: "registered" });
+      }
+      if (
+        path.startsWith("/control/presence/") &&
+        init?.method === "DELETE"
+      ) {
+        presence = false;
+        return Response.json({ status: "removed" });
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    };
+    const manager = new RelayManager({
+      runtimeDir,
+      port,
+      heartbeatMs: 10_000,
+      healthTimeoutMs: 200,
+      fetchImpl,
+      logger: silentLogger,
+    });
+
+    const bootstrap = manager.ensureReady();
+    await presenceStarted;
+    const disposed = manager.dispose();
+    releasePresence();
+
+    await disposed;
+    expect(await bootstrap).toMatchObject({ code: "relay_unhealthy" });
+    expect(presence).toBe(false);
+  });
 });
