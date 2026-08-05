@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import {
   mkdir,
+  link,
   open,
   readFile,
   rename,
@@ -58,6 +59,8 @@ export interface RelayRuntimeStoreOptions {
   platform?: NodeJS.Platform;
   now?: () => number;
   isProcessAlive?: (pid: number) => boolean;
+  /** @internal Test hook for deterministic state replacement races. */
+  beforeStateRemoval?: () => void | Promise<void>;
 }
 
 const STARTUP_LOCK_STALE_MS = 5_000;
@@ -128,6 +131,17 @@ function parseRuntimeState(value: unknown): RelayRuntimeState {
   };
 }
 
+function parseRuntimeStateText(text: string): RelayRuntimeState {
+  try {
+    return parseRuntimeState(JSON.parse(text));
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Invalid relay")) {
+      throw error;
+    }
+    throw new Error("Invalid relay runtime state: malformed JSON.");
+  }
+}
+
 function parseStartupLock(value: unknown): StartupLockRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Invalid startup lock.");
@@ -196,6 +210,7 @@ export function createRelayRuntimeStore(
     : getRelayRuntimePaths(env, platform);
   const now = options.now ?? Date.now;
   const isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
+  const beforeStateRemoval = options.beforeStateRemoval;
 
   async function ensureDirectory(): Promise<void> {
     await mkdir(paths.directory, { recursive: true, mode: 0o700 });
@@ -209,14 +224,7 @@ export function createRelayRuntimeStore(
       if (isMissingFile(error)) return null;
       throw error;
     }
-    try {
-      return parseRuntimeState(JSON.parse(text));
-    } catch (error) {
-      if (error instanceof Error && error.message.startsWith("Invalid relay")) {
-        throw error;
-      }
-      throw new Error("Invalid relay runtime state: malformed JSON.");
-    }
+    return parseRuntimeStateText(text);
   }
 
   async function writeState(state: RelayRuntimeState): Promise<void> {
@@ -242,9 +250,47 @@ export function createRelayRuntimeStore(
   }
 
   async function removeStateIfOwned(instanceNonce: string): Promise<boolean> {
-    const current = await readState();
-    if (!current || current.instanceNonce !== instanceNonce) return false;
-    await unlink(paths.stateFile).catch((error) => {
+    const quarantine = join(
+      paths.directory,
+      `relay.json.${process.pid}.${randomBytes(8).toString("hex")}.removing`
+    );
+    try {
+      await rename(paths.stateFile, quarantine);
+    } catch (error) {
+      if (isMissingFile(error)) return false;
+      throw error;
+    }
+
+    const restoreQuarantine = async (): Promise<void> => {
+      try {
+        await link(quarantine, paths.stateFile);
+      } catch (error) {
+        if (!isExistingFile(error)) throw error;
+      } finally {
+        await unlink(quarantine).catch((error) => {
+          if (!isMissingFile(error)) throw error;
+        });
+      }
+    };
+
+    let current: RelayRuntimeState;
+    try {
+      current = parseRuntimeStateText(await readFile(quarantine, "utf8"));
+    } catch (error) {
+      await restoreQuarantine();
+      throw error;
+    }
+    if (current.instanceNonce !== instanceNonce) {
+      await restoreQuarantine();
+      return false;
+    }
+    try {
+      await beforeStateRemoval?.();
+    } catch (error) {
+      await restoreQuarantine();
+      throw error;
+    }
+    await unlink(quarantine).catch((error) => {
       if (!isMissingFile(error)) throw error;
     });
     return true;

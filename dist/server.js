@@ -396,7 +396,8 @@ var FigmaConnection = class {
     }
   }
   handleClose(socket) {
-    if (this.socket === socket) this.socket = null;
+    if (this.socket !== socket) return;
+    this.socket = null;
     this.ready = false;
     this.channel = null;
     this.rejectAllPending(new Error("Figma connection closed."));
@@ -643,6 +644,7 @@ function isValidManagedId(value) {
 import { randomBytes } from "crypto";
 import {
   mkdir,
+  link,
   open,
   readFile as readFile2,
   rename,
@@ -698,6 +700,16 @@ function parseRuntimeState(value) {
     startedAt: record.startedAt
   };
 }
+function parseRuntimeStateText(text) {
+  try {
+    return parseRuntimeState(JSON.parse(text));
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Invalid relay")) {
+      throw error;
+    }
+    throw new Error("Invalid relay runtime state: malformed JSON.");
+  }
+}
 function parseStartupLock(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Invalid startup lock.");
@@ -751,6 +763,7 @@ function createRelayRuntimeStore(options = {}) {
   ) : getRelayRuntimePaths(env, platform);
   const now = options.now ?? Date.now;
   const isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
+  const beforeStateRemoval = options.beforeStateRemoval;
   async function ensureDirectory() {
     await mkdir(paths.directory, { recursive: true, mode: 448 });
   }
@@ -762,14 +775,7 @@ function createRelayRuntimeStore(options = {}) {
       if (isMissingFile(error)) return null;
       throw error;
     }
-    try {
-      return parseRuntimeState(JSON.parse(text));
-    } catch (error) {
-      if (error instanceof Error && error.message.startsWith("Invalid relay")) {
-        throw error;
-      }
-      throw new Error("Invalid relay runtime state: malformed JSON.");
-    }
+    return parseRuntimeStateText(text);
   }
   async function writeState(state) {
     const validated = parseRuntimeState(state);
@@ -794,9 +800,45 @@ function createRelayRuntimeStore(options = {}) {
     }
   }
   async function removeStateIfOwned(instanceNonce) {
-    const current = await readState();
-    if (!current || current.instanceNonce !== instanceNonce) return false;
-    await unlink(paths.stateFile).catch((error) => {
+    const quarantine = join(
+      paths.directory,
+      `relay.json.${process.pid}.${randomBytes(8).toString("hex")}.removing`
+    );
+    try {
+      await rename(paths.stateFile, quarantine);
+    } catch (error) {
+      if (isMissingFile(error)) return false;
+      throw error;
+    }
+    const restoreQuarantine = async () => {
+      try {
+        await link(quarantine, paths.stateFile);
+      } catch (error) {
+        if (!isExistingFile(error)) throw error;
+      } finally {
+        await unlink(quarantine).catch((error) => {
+          if (!isMissingFile(error)) throw error;
+        });
+      }
+    };
+    let current;
+    try {
+      current = parseRuntimeStateText(await readFile2(quarantine, "utf8"));
+    } catch (error) {
+      await restoreQuarantine();
+      throw error;
+    }
+    if (current.instanceNonce !== instanceNonce) {
+      await restoreQuarantine();
+      return false;
+    }
+    try {
+      await beforeStateRemoval?.();
+    } catch (error) {
+      await restoreQuarantine();
+      throw error;
+    }
+    await unlink(quarantine).catch((error) => {
       if (!isMissingFile(error)) throw error;
     });
     return true;
@@ -924,6 +966,7 @@ var RelayManager = class {
   verifiedState = null;
   presenceRegistered = false;
   disposed = false;
+  lifecycleGeneration = 0;
   constructor(options = {}) {
     this.port = options.port ?? DEFAULT_RELAY_PORT;
     this.heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
@@ -944,7 +987,8 @@ var RelayManager = class {
   ensureReady(timeoutMs = this.startupTimeoutMs) {
     if (this.ensureInFlight) return this.ensureInFlight;
     this.disposed = false;
-    const pending = this.ensureReadyInternal(timeoutMs);
+    const generation = this.lifecycleGeneration;
+    const pending = this.ensureReadyInternal(timeoutMs, generation);
     this.ensureInFlight = pending;
     const clearInFlight = () => {
       if (this.ensureInFlight === pending) this.ensureInFlight = null;
@@ -1001,22 +1045,18 @@ var RelayManager = class {
   async dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.lifecycleGeneration += 1;
+    this.bootstrapPromise = null;
     this.stopHeartbeat();
     const state = this.verifiedState;
-    this.presenceRegistered = false;
-    if (state) {
-      await this.controlRequest(
-        state,
-        `/control/presence/${encodeURIComponent(this.clientId)}`,
-        { method: "DELETE" }
-      ).catch(() => void 0);
-    }
     this.verifiedState = null;
+    this.presenceRegistered = false;
+    if (state) await this.removePresence(state);
   }
-  async ensureReadyInternal(timeoutMs) {
+  async ensureReadyInternal(timeoutMs, generation) {
     const initial = await this.classifyRelay();
     if (initial.result.code === "ready" && initial.state) {
-      return await this.activate(initial.state);
+      return await this.activate(initial.state, generation);
     }
     if (initial.result.code === "ready") {
       return {
@@ -1036,12 +1076,12 @@ var RelayManager = class {
     });
     const deadline = Date.now() + timeoutMs;
     if (!lock.acquired) {
-      return await this.waitForReady(deadline);
+      return await this.waitForReady(deadline, generation);
     }
     try {
       const afterLock = await this.classifyRelay();
       if (afterLock.result.code === "ready" && afterLock.state) {
-        return await this.activate(afterLock.state);
+        return await this.activate(afterLock.state, generation);
       }
       if (afterLock.result.code === "ready") {
         return {
@@ -1070,12 +1110,12 @@ var RelayManager = class {
           message: "Managed relay daemon could not be started."
         };
       }
-      return await this.waitForReady(deadline);
+      return await this.waitForReady(deadline, generation);
     } finally {
       await lock.release();
     }
   }
-  async waitForReady(deadline) {
+  async waitForReady(deadline, generation) {
     let lastResult = {
       code: "not_running",
       running: false,
@@ -1085,7 +1125,7 @@ var RelayManager = class {
       const classification = await this.classifyRelay();
       lastResult = classification.result;
       if (lastResult.code === "ready" && classification.state) {
-        return await this.activate(classification.state);
+        return await this.activate(classification.state, generation);
       }
       if (lastResult.code === "ready") {
         return {
@@ -1106,12 +1146,21 @@ var RelayManager = class {
       message: "Managed relay did not become ready before the startup timeout."
     };
   }
-  async activate(state) {
-    this.verifiedState = state;
+  async activate(state, generation) {
+    if (!this.isActiveGeneration(generation)) {
+      return this.disposedDuringBootstrapResult();
+    }
     if (!this.presenceRegistered) {
       await this.sendPresence(state);
+      if (!this.isActiveGeneration(generation)) {
+        await this.removePresence(state);
+        return this.disposedDuringBootstrapResult();
+      }
+      this.verifiedState = state;
       this.presenceRegistered = true;
-      this.startHeartbeat();
+      this.startHeartbeat(generation);
+    } else {
+      this.verifiedState = state;
     }
     return {
       code: "ready",
@@ -1120,17 +1169,15 @@ var RelayManager = class {
       port: state.port
     };
   }
-  startHeartbeat() {
+  startHeartbeat(generation) {
     if (this.heartbeatTimer) return;
     this.heartbeatTimer = setInterval(() => {
       const state = this.verifiedState;
-      if (!state) return;
-      void this.sendPresence(state).catch((error) => {
-        this.presenceRegistered = false;
-        this.logger.warn(
-          `Relay presence heartbeat failed: ${error instanceof Error ? error.message : String(error)}`
-        );
-      });
+      if (!state || !this.isActiveGeneration(generation)) {
+        this.stopHeartbeat();
+        return;
+      }
+      void this.refreshPresence(state, generation);
     }, this.heartbeatMs);
     this.heartbeatTimer.unref?.();
   }
@@ -1145,6 +1192,36 @@ var RelayManager = class {
       body: JSON.stringify({ clientId: this.clientId })
     });
     if (!response.ok) throw new Error("Relay rejected MCP presence.");
+  }
+  async refreshPresence(state, generation) {
+    try {
+      await this.sendPresence(state);
+      if (!this.isActiveGeneration(generation)) {
+        await this.removePresence(state);
+      }
+    } catch (error) {
+      this.presenceRegistered = false;
+      this.logger.warn(
+        `Relay presence heartbeat failed: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+  async removePresence(state) {
+    await this.controlRequest(
+      state,
+      `/control/presence/${encodeURIComponent(this.clientId)}`,
+      { method: "DELETE" }
+    ).catch(() => void 0);
+  }
+  isActiveGeneration(generation) {
+    return !this.disposed && generation === this.lifecycleGeneration;
+  }
+  disposedDuringBootstrapResult() {
+    return {
+      code: "relay_unhealthy",
+      running: true,
+      message: "MCP relay manager was disposed during bootstrap."
+    };
   }
   async classifyRelay() {
     let state = null;
@@ -1238,7 +1315,6 @@ var RelayManager = class {
           }
         };
       }
-      this.verifiedState = state;
       return {
         state,
         result: {
@@ -1253,8 +1329,7 @@ var RelayManager = class {
       `http://127.0.0.1:${this.port}/`
     );
     if (root.response) {
-      const text = await root.response.text().catch(() => "");
-      if (text.trim() === "WebSocket relay running") {
+      if (root.response.body.trim() === "WebSocket relay running") {
         return {
           result: {
             code: "legacy_relay_detected",
@@ -1275,13 +1350,17 @@ var RelayManager = class {
   async fetchWithTimeout(input, init = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.healthTimeoutMs);
-    timer.unref?.();
     try {
+      const response = await this.fetchImpl(input, {
+        ...init,
+        signal: controller.signal
+      });
       return {
-        response: await this.fetchImpl(input, {
-          ...init,
-          signal: controller.signal
-        }),
+        response: {
+          ok: response.ok,
+          status: response.status,
+          body: await response.text()
+        },
         timedOut: false
       };
     } catch {
@@ -1294,13 +1373,19 @@ var RelayManager = class {
     const headers = new Headers(init.headers);
     headers.set("authorization", `Bearer ${state.controlToken}`);
     if (init.body) headers.set("content-type", "application/json");
-    return await this.fetchImpl(`http://127.0.0.1:${state.port}${path}`, {
-      ...init,
-      headers
-    });
+    const result = await this.fetchWithTimeout(
+      `http://127.0.0.1:${state.port}${path}`,
+      { ...init, headers }
+    );
+    if (!result.response) {
+      throw new Error(
+        result.timedOut ? "Relay control request timed out." : "Relay control request failed."
+      );
+    }
+    return result.response;
   }
   async readJson(response) {
-    return JSON.parse(await response.text());
+    return JSON.parse(response.body);
   }
   requireVerifiedState() {
     if (!this.verifiedState || !this.presenceRegistered) {
@@ -3836,14 +3921,27 @@ async function main() {
     await figmaConnection.disconnect();
     await relayManager.dispose();
   });
-  transport.onclose = () => {
-    void cleanup();
+  let shutdownStarted = false;
+  const handleShutdown = () => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    const forcedExit = setTimeout(() => {
+      logger.warn("MCP cleanup timed out; exiting process");
+      process.exit(0);
+    }, 2e3);
+    void cleanup().catch((error) => {
+      logger.warn(
+        `MCP cleanup failed: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }).finally(() => {
+      clearTimeout(forcedExit);
+      process.exit(0);
+    });
   };
-  const handleSignal = () => {
-    void cleanup().finally(() => process.exit(0));
-  };
-  process.once("SIGINT", handleSignal);
-  process.once("SIGTERM", handleSignal);
+  transport.onclose = handleShutdown;
+  process.stdin.once("end", handleShutdown);
+  process.once("SIGINT", handleShutdown);
+  process.once("SIGTERM", handleShutdown);
   await startMcpTransport({
     bootstrap: () => relayManager.bootstrap(),
     connectTransport: () => server.connect(transport),

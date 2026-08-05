@@ -76,6 +76,29 @@ describe("relay per-user runtime state", () => {
     expect(await store.readState()).toBeNull();
   });
 
+  test("does not delete replacement state during owned cleanup", async () => {
+    const runtimeDir = await makeTempDirectory();
+    const replacement: RelayRuntimeState = {
+      ...stateA,
+      pid: 5678,
+      instanceNonce: "nonce_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      controlToken:
+        "token_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      startedAt: "2026-08-06T00:00:01.000Z",
+    };
+    const replacementStore = createRelayRuntimeStore({ runtimeDir });
+    const store = createRelayRuntimeStore({
+      runtimeDir,
+      beforeStateRemoval: async () => {
+        await replacementStore.writeState(replacement);
+      },
+    });
+    await store.writeState(stateA);
+
+    expect(await store.removeStateIfOwned(stateA.instanceNonce)).toBe(true);
+    expect(await store.readState()).toEqual(replacement);
+  });
+
   test("fails closed when relay state is malformed", async () => {
     const runtimeDir = await makeTempDirectory();
     const store = createRelayRuntimeStore({ runtimeDir });

@@ -6,6 +6,8 @@ interface RelayRuntimeStoreOptions {
     platform?: NodeJS.Platform;
     now?: () => number;
     isProcessAlive?: (pid: number) => boolean;
+    /** @internal Test hook for deterministic state replacement races. */
+    beforeStateRemoval?: () => void | Promise<void>;
 }
 
 type ShutdownReason = "explicit" | "forced" | "last_presence_gone" | "SIGINT" | "SIGTERM" | "test";

@@ -239,6 +239,7 @@ function summarizeRelayEnvelope(envelope) {
 import { randomBytes } from "crypto";
 import {
   mkdir,
+  link,
   open,
   readFile,
   rename,
@@ -294,6 +295,16 @@ function parseRuntimeState(value) {
     startedAt: record.startedAt
   };
 }
+function parseRuntimeStateText(text) {
+  try {
+    return parseRuntimeState(JSON.parse(text));
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Invalid relay")) {
+      throw error;
+    }
+    throw new Error("Invalid relay runtime state: malformed JSON.");
+  }
+}
 function parseStartupLock(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Invalid startup lock.");
@@ -347,6 +358,7 @@ function createRelayRuntimeStore(options = {}) {
   ) : getRelayRuntimePaths(env, platform);
   const now = options.now ?? Date.now;
   const isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
+  const beforeStateRemoval = options.beforeStateRemoval;
   async function ensureDirectory() {
     await mkdir(paths.directory, { recursive: true, mode: 448 });
   }
@@ -358,14 +370,7 @@ function createRelayRuntimeStore(options = {}) {
       if (isMissingFile(error)) return null;
       throw error;
     }
-    try {
-      return parseRuntimeState(JSON.parse(text));
-    } catch (error) {
-      if (error instanceof Error && error.message.startsWith("Invalid relay")) {
-        throw error;
-      }
-      throw new Error("Invalid relay runtime state: malformed JSON.");
-    }
+    return parseRuntimeStateText(text);
   }
   async function writeState(state) {
     const validated = parseRuntimeState(state);
@@ -390,9 +395,45 @@ function createRelayRuntimeStore(options = {}) {
     }
   }
   async function removeStateIfOwned(instanceNonce) {
-    const current = await readState();
-    if (!current || current.instanceNonce !== instanceNonce) return false;
-    await unlink(paths.stateFile).catch((error) => {
+    const quarantine = join(
+      paths.directory,
+      `relay.json.${process.pid}.${randomBytes(8).toString("hex")}.removing`
+    );
+    try {
+      await rename(paths.stateFile, quarantine);
+    } catch (error) {
+      if (isMissingFile(error)) return false;
+      throw error;
+    }
+    const restoreQuarantine = async () => {
+      try {
+        await link(quarantine, paths.stateFile);
+      } catch (error) {
+        if (!isExistingFile(error)) throw error;
+      } finally {
+        await unlink(quarantine).catch((error) => {
+          if (!isMissingFile(error)) throw error;
+        });
+      }
+    };
+    let current;
+    try {
+      current = parseRuntimeStateText(await readFile(quarantine, "utf8"));
+    } catch (error) {
+      await restoreQuarantine();
+      throw error;
+    }
+    if (current.instanceNonce !== instanceNonce) {
+      await restoreQuarantine();
+      return false;
+    }
+    try {
+      await beforeStateRemoval?.();
+    } catch (error) {
+      await restoreQuarantine();
+      throw error;
+    }
+    await unlink(quarantine).catch((error) => {
       if (!isMissingFile(error)) throw error;
     });
     return true;
