@@ -345,10 +345,15 @@ describe("MCP relay manager", () => {
     const bootstrap = manager.ensureReady();
     await presenceStarted;
     const disposed = manager.dispose();
+    const disposalState = await Promise.race([
+      disposed.then(() => "disposed"),
+      Bun.sleep(25).then(() => "waiting"),
+    ]);
     releasePresence();
 
     await disposed;
     expect(await bootstrap).toMatchObject({ code: "relay_unhealthy" });
+    expect(disposalState).toBe("waiting");
     expect(presence).toBe(false);
   });
 
@@ -390,10 +395,16 @@ describe("MCP relay manager", () => {
 
     const bootstrap = manager.ensureReady();
     await secondHealthStarted;
-    await manager.dispose();
+    const disposal = manager.dispose();
+    const disposalState = await Promise.race([
+      disposal.then(() => "disposed"),
+      Bun.sleep(25).then(() => "waiting"),
+    ]);
     releaseSecondHealth();
 
+    await disposal;
     expect(await bootstrap).toMatchObject({ code: "relay_unhealthy" });
+    expect(disposalState).toBe("waiting");
     expect(spawnCount).toBe(0);
   });
 

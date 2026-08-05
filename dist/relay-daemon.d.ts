@@ -18,6 +18,12 @@ interface RelayDaemonOptions extends RelayRuntimeStoreOptions {
     presenceTtlMs?: number;
     reservationTtlMs?: number;
     shutdownGraceMs?: number;
+    /** @internal Allows deterministic tests of orphaned startup cleanup. */
+    startupShutdownGraceMs?: number;
+    /** @internal Test hook for delaying runtime state publication. */
+    beforeStatePublication?: () => void | Promise<void>;
+    /** @internal Test hook for observing shutdown requested before initialization. */
+    onDeferredShutdownRequest?: (reason: ShutdownReason) => void;
 }
 declare function startRelayDaemon(options?: RelayDaemonOptions): Promise<{
     port: number;

@@ -273,11 +273,15 @@ export class RelayManager {
     this.lifecycleGeneration += 1;
     this.bootstrapPromise = null;
     this.stopHeartbeat();
+    const bootstrap = this.ensureInFlight;
+    const heartbeat = this.heartbeatInFlight;
+    const pendingOperations: Promise<unknown>[] = [];
+    if (bootstrap) pendingOperations.push(bootstrap);
+    if (heartbeat) pendingOperations.push(heartbeat);
+    await Promise.allSettled(pendingOperations);
     const state = this.verifiedState;
     this.verifiedState = null;
     this.presenceInstanceNonce = null;
-    const heartbeat = this.heartbeatInFlight;
-    if (heartbeat) await heartbeat;
     if (state) await this.removePresence(state);
   }
 

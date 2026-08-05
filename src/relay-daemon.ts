@@ -22,6 +22,12 @@ export interface RelayDaemonOptions extends RelayRuntimeStoreOptions {
   presenceTtlMs?: number;
   reservationTtlMs?: number;
   shutdownGraceMs?: number;
+  /** @internal Allows deterministic tests of orphaned startup cleanup. */
+  startupShutdownGraceMs?: number;
+  /** @internal Test hook for delaying runtime state publication. */
+  beforeStatePublication?: () => void | Promise<void>;
+  /** @internal Test hook for observing shutdown requested before initialization. */
+  onDeferredShutdownRequest?: (reason: ShutdownReason) => void;
 }
 
 function randomSecret(byteLength: number): string {
@@ -85,6 +91,7 @@ export async function startRelayDaemon(options: RelayDaemonOptions = {}) {
   function requestShutdown(reason: ShutdownReason): void | Promise<void> {
     if (shutdownImpl) return shutdownImpl(reason);
     pendingShutdownReason ??= reason;
+    options.onDeferredShutdownRequest?.(reason);
   }
 
   const relay = startRelayServer({
@@ -97,6 +104,7 @@ export async function startRelayDaemon(options: RelayDaemonOptions = {}) {
       presenceTtlMs: options.presenceTtlMs,
       reservationTtlMs: options.reservationTtlMs,
       shutdownGraceMs: options.shutdownGraceMs,
+      startupShutdownGraceMs: options.startupShutdownGraceMs,
       onIdleShutdown: () => requestShutdown("last_presence_gone"),
       onControlShutdown: (reason) => requestShutdown(reason),
     },
@@ -112,6 +120,7 @@ export async function startRelayDaemon(options: RelayDaemonOptions = {}) {
   };
 
   try {
+    await options.beforeStatePublication?.();
     await runtime.writeState(state);
   } catch (error) {
     await relay.close(true);

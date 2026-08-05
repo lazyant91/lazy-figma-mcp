@@ -130,4 +130,59 @@ describe("managed relay daemon", () => {
     await waitUntil(async () => (await store.readState()) === null);
     await expect(fetch(`http://127.0.0.1:${port}/healthz`)).rejects.toThrow();
   }, 20_000);
+
+  test("honors startup idle shutdown while state publication is pending", async () => {
+    const runtimeDir = await makeTempDirectory();
+    let markPublicationPending!: () => void;
+    let releasePublication!: () => void;
+    let markShutdownDeferred!: () => void;
+    const publicationPending = new Promise<void>((resolve) => {
+      markPublicationPending = resolve;
+    });
+    const publicationGate = new Promise<void>((resolve) => {
+      releasePublication = resolve;
+    });
+    const shutdownDeferred = new Promise<void>((resolve) => {
+      markShutdownDeferred = resolve;
+    });
+    const startPromise = startRelayDaemon({
+      runtimeDir,
+      port: 0,
+      startupShutdownGraceMs: 100,
+      beforeStatePublication: async () => {
+        markPublicationPending();
+        await publicationGate;
+      },
+      onDeferredShutdownRequest: () => markShutdownDeferred(),
+    });
+    let daemon: Awaited<ReturnType<typeof startRelayDaemon>> | null = null;
+
+    try {
+      expect(
+        await Promise.race([
+          publicationPending.then(() => "pending"),
+          Bun.sleep(2_000).then(() => "not_gated"),
+        ])
+      ).toBe("pending");
+      expect(
+        await Promise.race([
+          shutdownDeferred.then(() => "deferred"),
+          Bun.sleep(5_000).then(() => "not_deferred"),
+        ])
+      ).toBe("deferred");
+      releasePublication();
+      daemon = await startPromise;
+      const store = createRelayRuntimeStore({ runtimeDir });
+
+      await daemon.finished;
+      expect(await store.readState()).toBeNull();
+      await expect(
+        fetch(`http://127.0.0.1:${daemon.port}/healthz`)
+      ).rejects.toThrow();
+    } finally {
+      releasePublication();
+      daemon ??= await startPromise;
+      await daemon.shutdown("test");
+    }
+  }, 15_000);
 });

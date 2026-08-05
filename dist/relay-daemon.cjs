@@ -1180,6 +1180,7 @@ async function startRelayDaemon(options = {}) {
   function requestShutdown(reason) {
     if (shutdownImpl) return shutdownImpl(reason);
     pendingShutdownReason ??= reason;
+    options.onDeferredShutdownRequest?.(reason);
   }
   const relay = startRelayServer({
     hostname: DEFAULT_RELAY_HOST,
@@ -1191,6 +1192,7 @@ async function startRelayDaemon(options = {}) {
       presenceTtlMs: options.presenceTtlMs,
       reservationTtlMs: options.reservationTtlMs,
       shutdownGraceMs: options.shutdownGraceMs,
+      startupShutdownGraceMs: options.startupShutdownGraceMs,
       onIdleShutdown: () => requestShutdown("last_presence_gone"),
       onControlShutdown: (reason) => requestShutdown(reason)
     }
@@ -1204,6 +1206,7 @@ async function startRelayDaemon(options = {}) {
     startedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
   try {
+    await options.beforeStatePublication?.();
     await runtime.writeState(state);
   } catch (error) {
     await relay.close(true);
