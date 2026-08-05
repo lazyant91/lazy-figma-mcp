@@ -75,13 +75,17 @@ describe("Lazy Figma MCP project contract", () => {
     const required = [
       "Z:\\workspace\\lazy-figma-mcp\\src\\plugin\\manifest.json",
       "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js",
+      "Z:\\workspace\\lazy-figma-mcp\\dist\\relay-daemon.js",
+      "prepare_figma",
+      "get_relay_status",
+      "shutdown_relay",
       "bun socket",
-      "join_channel",
     ];
 
     for (const marker of required) {
       expect(usage).toContain(marker);
     }
+    expect(usage).not.toContain("join_channel");
     expect(readme).toContain("# Lazy Figma MCP");
     expect(readme).toContain("USAGE.md");
     expect(await exists("DRAGME.md")).toBe(false);
