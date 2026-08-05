@@ -370,9 +370,9 @@
 
           <h2>How to Use</h2>
           <ol>
-            <li>Run <code>bun socket</code> from the repository root</li>
-            <li>Connect this plugin to port 3055</li>
-            <li>Join the displayed channel from your MCP client</li>
+            <li>Start a Codex task that uses Lazy Figma MCP</li>
+            <li>Open the target file and run this development plugin</li>
+            <li>If the automatic connection fails, press Connect to retry</li>
           </ol>
         </div>
       </div>
@@ -386,6 +386,8 @@
         serverPort: 3055,
         pendingRequests: new Map(),
         channel: null,
+        instanceId: generatePluginInstanceId(),
+        lastErrorMessage: null,
       };
 
       // UI Elements
@@ -414,10 +416,10 @@
             ? "Connected to the local MCP server"
             : "Not connected to the local MCP server");
 
-        // Add instructions for localhost when disconnected.
+        // The MCP starts the relay. Connect remains a manual retry after a failed auto-connect.
         if (!isConnected) {
           statusMessage +=
-            "\n\nRun this in your terminal, then connect:\nbun socket";
+            "\n\nThe MCP starts the relay automatically. If the first connection failed, press Connect to retry.";
         }
 
         connectionStatus.textContent = statusMessage;
@@ -443,12 +445,18 @@
       // Connect to WebSocket server
       async function connectToServer(port) {
         try {
-          if (state.connected && state.socket) {
-            updateConnectionStatus(true, "Already connected to server");
+          if (state.socket) {
+            updateConnectionStatus(
+              state.connected,
+              state.connected
+                ? "Already connected to server"
+                : "Connection already in progress"
+            );
             return;
           }
 
           state.serverPort = port;
+          state.lastErrorMessage = null;
           const wsUrl = `ws://localhost:${port}`;
 
           state.socket = new WebSocket(wsUrl);
@@ -458,10 +466,13 @@
             const channelName = generateChannelName();
             state.channel = channelName;
 
-            // Join the channel using the same format as App.tsx
+            // Register this Figma plugin without exposing the channel to the MCP client.
             state.socket.send(
               JSON.stringify({
-                type: "join",
+                type: "register",
+                role: "figma-plugin",
+                protocolVersion: 2,
+                instanceId: state.instanceId,
                 channel: channelName.trim(),
               })
             );
@@ -472,20 +483,17 @@
               const data = JSON.parse(event.data);
 
               if (data.type === "system") {
-                // Successfully joined channel
-                if (data.message && data.message.result) {
+                if (data.code === "plugin_registered") {
                   state.connected = true;
-                  const channelName = data.channel;
                   updateConnectionStatus(
                     true,
-                    `Connected to server in channel: ${channelName}`
+                    `Connected to the managed relay on port ${port}`
                   );
-                  // Notify the plugin code
                   parent.postMessage(
                     {
                       pluginMessage: {
                         type: "notify",
-                        message: `Connected to Lazy Figma MCP on port ${port} in channel: ${channelName}`,
+                        message: `Connected to Lazy Figma MCP on port ${port}`,
                       },
                     },
                     "*"
@@ -493,7 +501,16 @@
                 }
               } else if (data.type === "error") {
                 console.error("Error:", data.message);
-                updateConnectionStatus(false, `Error: ${data.message}`);
+                if (data.code === "plugin_conflict") {
+                  state.lastErrorMessage =
+                    "Lazy Figma MCP 플러그인은 하나만 실행해 주세요.";
+                } else if (data.code === "protocol_mismatch") {
+                  state.lastErrorMessage =
+                    "Protocol mismatch: rebuild the MCP and reload this development plugin.";
+                } else {
+                  state.lastErrorMessage = `Error: ${data.message}`;
+                }
+                updateConnectionStatus(false, state.lastErrorMessage);
                 state.socket.close();
               }
 
@@ -506,12 +523,16 @@
           state.socket.onclose = () => {
             state.connected = false;
             state.socket = null;
-            updateConnectionStatus(false, "Disconnected from server");
+            updateConnectionStatus(
+              false,
+              state.lastErrorMessage || "Disconnected from server"
+            );
           };
 
           state.socket.onerror = (error) => {
             console.error("WebSocket error:", error);
-            updateConnectionStatus(false, "Connection error");
+            state.lastErrorMessage = "Connection error";
+            updateConnectionStatus(false, state.lastErrorMessage);
             state.connected = false;
             state.socket = null;
           };
@@ -527,6 +548,7 @@
       // Disconnect from websocket server
       function disconnectFromServer() {
         if (state.socket) {
+          state.lastErrorMessage = null;
           state.socket.close();
           state.socket = null;
           state.connected = false;
@@ -537,6 +559,7 @@
       // Handle messages from the WebSocket
       async function handleSocketMessage(payload) {
         const data = payload.message;
+        if (!data || typeof data !== "object") return;
 
         // If it's a response to a previous request
         if (data.id && state.pendingRequests.has(data.id)) {
@@ -669,6 +692,14 @@
           bytes,
           (value) => characters[value % characters.length]
         ).join("");
+      }
+
+      function generatePluginInstanceId() {
+        const bytes = new Uint8Array(16);
+        crypto.getRandomValues(bytes);
+        return `plugin_${Array.from(bytes, (value) =>
+          value.toString(16).padStart(2, "0")
+        ).join("")}`;
       }
 
       // Tab switching

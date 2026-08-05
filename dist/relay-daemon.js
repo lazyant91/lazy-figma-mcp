@@ -992,7 +992,12 @@ function startRelayServer(options = {}) {
         } catch (error) {
           const message = error instanceof Error ? error.message : "Invalid relay message.";
           logger.warn(`Rejected relay message: ${message}`);
-          sendError(ws, message);
+          sendError(
+            ws,
+            message,
+            void 0,
+            message.includes("protocolVersion") ? "protocol_mismatch" : void 0
+          );
         }
       },
       close(ws) {

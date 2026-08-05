@@ -687,7 +687,14 @@ export function startRelayServer(options: RelayServerOptions = {}) {
           const message =
             error instanceof Error ? error.message : "Invalid relay message.";
           logger.warn(`Rejected relay message: ${message}`);
-          sendError(ws, message);
+          sendError(
+            ws,
+            message,
+            undefined,
+            message.includes("protocolVersion")
+              ? "protocol_mismatch"
+              : undefined
+          );
         }
       },
       close(ws) {

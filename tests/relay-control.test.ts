@@ -202,6 +202,26 @@ describe("managed relay control API", () => {
     });
   });
 
+  test("reports plugin protocol mismatch with a stable error code", async () => {
+    const { relay } = startManagedRelay();
+    const plugin = await connect(relay);
+    const rejection = waitForJson(plugin, (value) => value.type === "error");
+    plugin.send(
+      JSON.stringify({
+        type: "register",
+        role: "figma-plugin",
+        protocolVersion: 1,
+        instanceId: pluginInstanceId,
+        channel,
+      })
+    );
+
+    expect(await rejection).toMatchObject({
+      type: "error",
+      code: "protocol_mismatch",
+    });
+  });
+
   test("atomically acquires and binds one plugin lease", async () => {
     const { relay } = startManagedRelay();
     await registerPlugin(relay);

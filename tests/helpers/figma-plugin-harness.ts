@@ -29,8 +29,10 @@ export type PluginHarness = {
     pageChildrenReads: string[];
     setCurrentPageIds: string[];
     viewportNodeIds: string[][];
+    uiMessages: unknown[];
   };
   call<T = unknown>(command: string, params?: Record<string, unknown>): Promise<T>;
+  runPlugin(command?: string): void;
   evaluate<T = unknown>(expression: string): T;
 };
 
@@ -50,8 +52,10 @@ export function createPluginHarness(options: HarnessOptions): PluginHarness {
     pageChildrenReads: [] as string[],
     setCurrentPageIds: [] as string[],
     viewportNodeIds: [] as string[][],
+    uiMessages: [] as unknown[],
   };
   const nodes = new Map<string, MockNode>();
+  const eventHandlers = new Map<string, (event: any) => void>();
 
   for (const page of options.pages) {
     attachTree(page);
@@ -145,7 +149,12 @@ export function createPluginHarness(options: HarnessOptions): PluginHarness {
     get currentPage() {
       return currentPage;
     },
-    ui: { postMessage() {}, onmessage: null },
+    ui: {
+      postMessage(message: unknown) {
+        calls.uiMessages.push(message);
+      },
+      onmessage: null,
+    },
     clientStorage: {
       async getAsync() {
         return null;
@@ -159,7 +168,9 @@ export function createPluginHarness(options: HarnessOptions): PluginHarness {
     },
     mixed: Symbol("mixed"),
     showUI() {},
-    on() {},
+    on(event: string, handler: (event: any) => void) {
+      eventHandlers.set(event, handler);
+    },
     notify() {},
     closePlugin() {},
     async getNodeByIdAsync(id: string) {
@@ -218,6 +229,9 @@ export function createPluginHarness(options: HarnessOptions): PluginHarness {
         "handleCommand(__command, __params)",
         context
       )) as T;
+    },
+    runPlugin(command = "") {
+      eventHandlers.get("run")?.({ command });
     },
     evaluate<T>(expression: string) {
       return vm.runInContext(expression, context) as T;
