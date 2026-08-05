@@ -6,6 +6,13 @@ import { z } from "zod";
 import WebSocket from "ws";
 import { v4 as uuidv4 } from "uuid";
 import { readFile } from "fs/promises";
+import {
+  assertExclusivePageScope,
+  documentInfoShape,
+  pageIdField,
+  pageIdShape,
+  pageScopeShape,
+} from "./page-contract.js";
 
 // Define TypeScript interfaces for Figma responses
 interface FigmaResponse {
@@ -89,26 +96,74 @@ const WS_URL = serverUrl === 'localhost' ? `ws://${serverUrl}` : `wss://${server
 // Document Info Tool
 server.tool(
   "get_document_info",
-  "Get detailed information about the current Figma document",
-  {},
-  async () => {
+  "Get the current page summary and the full Figma page metadata index without loading other page contents",
+  documentInfoShape,
+  async ({ refresh }: any) => {
     try {
-      const result = await sendCommandToFigma("get_document_info");
+      const result = await sendCommandToFigma("get_document_info", {
+        refresh: Boolean(refresh),
+      });
       return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(result)
-          }
-        ]
+        content: [{ type: "text", text: JSON.stringify(result) }],
       };
     } catch (error) {
       return {
         content: [
           {
             type: "text",
-            text: `Error getting document info: ${error instanceof Error ? error.message : String(error)
-              }`,
+            text: `Error getting document info: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+server.tool(
+  "get_page_info",
+  "Load one Figma page internally and return its top-level nodes without changing the visible page",
+  pageIdShape,
+  async ({ pageId }: any) => {
+    try {
+      const result = await sendCommandToFigma("get_page_info", { pageId });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error getting page info: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+server.tool(
+  "switch_page",
+  "Switch the visible Figma Desktop canvas to a specific page. This changes what the user is currently viewing.",
+  pageIdShape,
+  async ({ pageId }: any) => {
+    try {
+      const result = await sendCommandToFigma("switch_page", { pageId });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error switching page: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
           },
         ],
       };
@@ -363,8 +418,11 @@ server.tool(
       .string()
       .optional()
       .describe("Optional parent node ID to append the rectangle to"),
+    pageId: pageIdField.optional().describe(
+      "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
+    ),
   },
-  async ({ x, y, width, height, name, parentId }: any) => {
+  async ({ x, y, width, height, name, parentId, pageId }: any) => {
     try {
       const result = await sendCommandToFigma("create_rectangle", {
         x,
@@ -373,6 +431,7 @@ server.tool(
         height,
         name: name || "Rectangle",
         parentId,
+        pageId,
       });
       return {
         content: [
@@ -410,6 +469,9 @@ server.tool(
       .string()
       .optional()
       .describe("Optional parent node ID to append the frame to"),
+    pageId: pageIdField.optional().describe(
+      "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
+    ),
     fillColor: z
       .object({
         r: z.number().min(0).max(1).describe("Red component (0-1)"),
@@ -464,6 +526,7 @@ server.tool(
     height,
     name,
     parentId,
+    pageId,
     fillColor,
     strokeColor,
     strokeWeight,
@@ -487,6 +550,7 @@ server.tool(
         height,
         name: name || "Frame",
         parentId,
+        pageId,
         fillColor: fillColor || { r: 1, g: 1, b: 1, a: 1 },
         strokeColor: strokeColor,
         strokeWeight: strokeWeight,
@@ -560,8 +624,11 @@ server.tool(
       .string()
       .optional()
       .describe("Optional parent node ID to append the text to"),
+    pageId: pageIdField.optional().describe(
+      "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
+    ),
   },
-  async ({ x, y, text, fontSize, fontWeight, fontColor, name, parentId }: any) => {
+  async ({ x, y, text, fontSize, fontWeight, fontColor, name, parentId, pageId }: any) => {
     try {
       const result = await sendCommandToFigma("create_text", {
         x,
@@ -572,6 +639,7 @@ server.tool(
         fontColor: fontColor || { r: 0, g: 0, b: 0, a: 1 },
         name: name || "Text",
         parentId,
+        pageId,
       });
       const typedResult = result as { name: string; id: string };
       return {
@@ -966,26 +1034,26 @@ server.tool(
 // Get Local Components Tool
 server.tool(
   "get_local_components",
-  "Get all local components from the Figma document",
-  {},
-  async () => {
+  "Get local components from selected pages. With no page scope, scans all pages for backward compatibility.",
+  pageScopeShape,
+  async ({ pageId, pageIds }: any) => {
     try {
-      const result = await sendCommandToFigma("get_local_components");
+      assertExclusivePageScope({ pageId, pageIds });
+      const result = await sendCommandToFigma("get_local_components", {
+        pageId,
+        pageIds,
+      });
       return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(result)
-          }
-        ]
+        content: [{ type: "text", text: JSON.stringify(result) }],
       };
     } catch (error) {
       return {
         content: [
           {
             type: "text",
-            text: `Error getting local components: ${error instanceof Error ? error.message : String(error)
-              }`,
+            text: `Error getting local components: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
           },
         ],
       };
@@ -1205,8 +1273,11 @@ server.tool(
     x: z.number().describe("X position"),
     y: z.number().describe("Y position"),
     parentId: z.string().optional().describe("Optional parent node ID to place the instance into"),
+    pageId: pageIdField.optional().describe(
+      "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
+    ),
   },
-  async ({ componentId, componentKey, x, y, parentId }: any) => {
+  async ({ componentId, componentKey, x, y, parentId, pageId }: any) => {
     try {
       const result = await sendCommandToFigma("create_component_instance", {
         componentId,
@@ -1214,6 +1285,7 @@ server.tool(
         x,
         y,
         parentId,
+        pageId,
       });
       const typedResult = result as any;
       return {
@@ -1384,9 +1456,12 @@ server.prompt(
             text: `When working with Figma designs, follow these best practices:
 
 1. Start with Document Structure:
-   - First use get_document_info() to understand the current document
-   - Plan your layout hierarchy before creating elements
-   - Create a main container frame for each screen/section
+   - Call get_document_info() once after joining the channel.
+   - Retain the returned page IDs and reuse them instead of rescanning all pages.
+   - Use get_page_info(pageId) or page-scoped searches only for pages needed by the task.
+   - Use switch_page(pageId) only when the user needs the visible canvas to change.
+   - Plan your layout hierarchy before creating elements.
+   - Create a main container frame for each screen/section.
 
 2. Naming Conventions:
    - Use descriptive, semantic names for all elements
@@ -1487,10 +1562,21 @@ server.tool(
   "scan_text_nodes",
   "Scan all text nodes in the selected Figma node",
   {
-    nodeId: z.string().describe("ID of the node to scan"),
+    nodeId: z
+      .string()
+      .optional()
+      .describe("Optional node root; cannot be combined with pageId or pageIds"),
+    ...pageScopeShape,
   },
-  async ({ nodeId }: any) => {
+  async ({ nodeId, pageId, pageIds }: any) => {
     try {
+      assertExclusivePageScope({ pageId, pageIds });
+      if (nodeId && (pageId || pageIds)) {
+        throw new Error("nodeId cannot be combined with pageId or pageIds");
+      }
+      if (!nodeId && !pageId && !pageIds) {
+        throw new Error("Provide nodeId, pageId, or pageIds");
+      }
       // Initial response to indicate we're starting the process
       const initialStatus = {
         type: "text" as const,
@@ -1500,8 +1586,10 @@ server.tool(
       // Use the plugin's scan_text_nodes function with chunking flag
       const result = await sendCommandToFigma("scan_text_nodes", {
         nodeId,
-        useChunking: true,  // Enable chunking on the plugin side
-        chunkSize: 10       // Process 10 nodes at a time
+        pageId,
+        pageIds,
+        useChunking: true,
+        chunkSize: 10,
       });
 
       // If the result indicates chunking was used, format the response accordingly
@@ -1564,11 +1652,25 @@ server.tool(
   "scan_nodes_by_types",
   "Scan for child nodes with specific types in the selected Figma node",
   {
-    nodeId: z.string().describe("ID of the node to scan"),
-    types: z.array(z.string()).describe("Array of node types to find in the child nodes (e.g. ['COMPONENT', 'FRAME'])")
+    nodeId: z
+      .string()
+      .optional()
+      .describe("Optional node root; cannot be combined with pageId or pageIds"),
+    ...pageScopeShape,
+    types: z
+      .array(z.string())
+      .min(1)
+      .describe("Node types to find, such as COMPONENT or FRAME"),
   },
-  async ({ nodeId, types }: any) => {
+  async ({ nodeId, pageId, pageIds, types }: any) => {
     try {
+      assertExclusivePageScope({ pageId, pageIds });
+      if (nodeId && (pageId || pageIds)) {
+        throw new Error("nodeId cannot be combined with pageId or pageIds");
+      }
+      if (!nodeId && !pageId && !pageIds) {
+        throw new Error("Provide nodeId, pageId, or pageIds");
+      }
       // Initial response to indicate we're starting the process
       const initialStatus = {
         type: "text" as const,
@@ -1578,7 +1680,9 @@ server.tool(
       // Use the plugin's scan_nodes_by_types function
       const result = await sendCommandToFigma("scan_nodes_by_types", {
         nodeId,
-        types
+        pageId,
+        pageIds,
+        types,
       });
 
       // Format the response
@@ -2466,19 +2570,25 @@ server.tool(
 // Set Focus Tool
 server.tool(
   "set_focus",
-  "Set focus on a specific node in Figma by selecting it and scrolling viewport to it",
+  "Focus a node by selecting it and scrolling to it. If the node is on another page, this visibly switches the Figma page.",
   {
     nodeId: z.string().describe("The ID of the node to focus on"),
   },
   async ({ nodeId }: any) => {
     try {
       const result = await sendCommandToFigma("set_focus", { nodeId });
-      const typedResult = result as { name: string; id: string };
+      const typedResult = result as {
+        name: string;
+        id: string;
+        pageId: string;
+        pageName: string;
+        pageChanged: boolean;
+      };
       return {
         content: [
           {
             type: "text",
-            text: `Focused on node "${typedResult.name}" (ID: ${typedResult.id})`,
+            text: `Focused on node "${typedResult.name}" (ID: ${typedResult.id}) on page "${typedResult.pageName}" (${typedResult.pageId}). Visible page changed: ${typedResult.pageChanged}.`,
           },
         ],
       };
@@ -2498,19 +2608,27 @@ server.tool(
 // Set Selections Tool
 server.tool(
   "set_selections",
-  "Set selection to multiple nodes in Figma and scroll viewport to show them",
+  "Select multiple nodes from one page and scroll to show them. Nodes from different pages are rejected; another target page is visibly opened when required.",
   {
     nodeIds: z.array(z.string()).describe("Array of node IDs to select"),
   },
   async ({ nodeIds }: any) => {
     try {
       const result = await sendCommandToFigma("set_selections", { nodeIds });
-      const typedResult = result as { selectedNodes: Array<{ name: string; id: string }>; count: number };
+      const typedResult = result as {
+        selectedNodes: Array<{ name: string; id: string }>;
+        count: number;
+        pageId: string;
+        pageName: string;
+        pageChanged: boolean;
+      };
       return {
         content: [
           {
             type: "text",
-            text: `Selected ${typedResult.count} nodes: ${typedResult.selectedNodes.map(node => `"${node.name}" (${node.id})`).join(', ')}`,
+            text: `Selected ${typedResult.count} nodes on page "${typedResult.pageName}" (${typedResult.pageId}); visible page changed: ${typedResult.pageChanged}. Nodes: ${typedResult.selectedNodes
+              .map((node) => `"${node.name}" (${node.id})`)
+              .join(", ")}`,
           },
         ],
       };
@@ -2615,6 +2733,8 @@ This detailed process ensures you correctly interpret the reaction data, prepare
 // Define command types and parameters
 type FigmaCommand =
   | "get_document_info"
+  | "get_page_info"
+  | "switch_page"
   | "get_selection"
   | "get_node_info"
   | "get_nodes_info"
@@ -2660,7 +2780,9 @@ type FigmaCommand =
   | "set_parent";
 
 type CommandParams = {
-  get_document_info: Record<string, never>;
+  get_document_info: { refresh?: boolean };
+  get_page_info: { pageId: string };
+  switch_page: { pageId: string };
   get_selection: Record<string, never>;
   get_node_info: { nodeId: string };
   get_nodes_info: { nodeIds: string[] };
@@ -2671,6 +2793,7 @@ type CommandParams = {
     height: number;
     name?: string;
     parentId?: string;
+    pageId?: string;
   };
   create_frame: {
     x: number;
@@ -2679,6 +2802,7 @@ type CommandParams = {
     height: number;
     name?: string;
     parentId?: string;
+    pageId?: string;
     fillColor?: { r: number; g: number; b: number; a?: number };
     strokeColor?: { r: number; g: number; b: number; a?: number };
     strokeWeight?: number;
@@ -2692,6 +2816,7 @@ type CommandParams = {
     fontColor?: { r: number; g: number; b: number; a?: number };
     name?: string;
     parentId?: string;
+    pageId?: string;
   };
   set_fill_color: {
     nodeId: string;
@@ -2725,12 +2850,15 @@ type CommandParams = {
     nodeIds: string[];
   };
   get_styles: Record<string, never>;
-  get_local_components: Record<string, never>;
+  get_local_components: { pageId?: string; pageIds?: string[] };
   get_team_components: Record<string, never>;
   create_component_instance: {
-    componentKey: string;
+    componentId?: string;
+    componentKey?: string;
     x: number;
     y: number;
+    parentId?: string;
+    pageId?: string;
   };
   get_instance_overrides: {
     instanceNodeId: string | null;
@@ -2765,7 +2893,9 @@ type CommandParams = {
     text: string;
   };
   scan_text_nodes: {
-    nodeId: string;
+    nodeId?: string;
+    pageId?: string;
+    pageIds?: string[];
     useChunking: boolean;
     chunkSize: number;
   };
@@ -2786,7 +2916,9 @@ type CommandParams = {
   };
   set_multiple_annotations: SetMultipleAnnotationsParams;
   scan_nodes_by_types: {
-    nodeId: string;
+    nodeId?: string;
+    pageId?: string;
+    pageIds?: string[];
     types: Array<string>;
   };
   get_reactions: { nodeIds: string[] };
@@ -2821,6 +2953,7 @@ type CommandParams = {
     width: number;
     height: number;
     name?: string;
+    pageId?: string;
   };
   set_parent: {
     nodeId: string;
@@ -3200,8 +3333,11 @@ server.tool(
     width: z.number().describe("Width of the section"),
     height: z.number().describe("Height of the section"),
     name: z.string().optional().describe("Optional name for the section"),
+    pageId: pageIdField.optional().describe(
+      "Optional target page ID. Does not change the visible page."
+    ),
   },
-  async ({ x, y, width, height, name }: any) => {
+  async ({ x, y, width, height, name, pageId }: any) => {
     try {
       const result = await sendCommandToFigma("create_section", {
         x,
@@ -3209,6 +3345,7 @@ server.tool(
         width,
         height,
         name: name || "Section",
+        pageId,
       });
       const typedResult = result as { name: string; id: string };
       return {

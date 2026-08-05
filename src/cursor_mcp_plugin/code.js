@@ -6,6 +6,208 @@ const state = {
   serverPort: 3055, // Default port
 };
 
+const documentContext = {
+  revision: 0,
+  initializedAt: null,
+  currentPageIdAtRefresh: null,
+  pagesById: new Map(),
+  pageIdsByNormalizedName: new Map(),
+  loadedPageIds: new Set(),
+};
+
+function normalizePageName(name) {
+  return String(name || "").trim().toLowerCase();
+}
+
+function pageMetadata(page, index) {
+  return {
+    id: page.id,
+    name: page.name,
+    index,
+  };
+}
+
+function refreshDocumentContext() {
+  const pagesById = new Map();
+  const pageIdsByNormalizedName = new Map();
+  const existingPageIds = new Set();
+
+  figma.root.children.forEach((page, index) => {
+    const metadata = pageMetadata(page, index);
+    pagesById.set(page.id, metadata);
+    existingPageIds.add(page.id);
+
+    const normalizedName = normalizePageName(page.name);
+    const ids = pageIdsByNormalizedName.get(normalizedName) || [];
+    ids.push(page.id);
+    pageIdsByNormalizedName.set(normalizedName, ids);
+  });
+
+  documentContext.pagesById = pagesById;
+  documentContext.pageIdsByNormalizedName = pageIdsByNormalizedName;
+  documentContext.loadedPageIds = new Set(
+    Array.from(documentContext.loadedPageIds).filter((id) =>
+      existingPageIds.has(id)
+    )
+  );
+  documentContext.loadedPageIds.add(figma.currentPage.id);
+  documentContext.currentPageIdAtRefresh = figma.currentPage.id;
+  documentContext.initializedAt = Date.now();
+  documentContext.revision += 1;
+
+  return documentContext;
+}
+
+function ensureDocumentContext(refresh = false) {
+  if (refresh || documentContext.revision === 0) {
+    return refreshDocumentContext();
+  }
+  return documentContext;
+}
+
+function findPageNodeById(pageId) {
+  return figma.root.children.find((page) => page.id === pageId) || null;
+}
+
+async function resolvePage(pageId) {
+  if (!pageId) {
+    throw new Error("PAGE_NOT_FOUND: A pageId is required.");
+  }
+
+  ensureDocumentContext(false);
+  let page = documentContext.pagesById.has(pageId)
+    ? findPageNodeById(pageId)
+    : null;
+
+  if (!page) {
+    refreshDocumentContext();
+    page = documentContext.pagesById.has(pageId)
+      ? findPageNodeById(pageId)
+      : null;
+  }
+
+  if (!page) {
+    throw new Error(
+      `PAGE_NOT_FOUND: Page ${pageId} does not exist in the current document.`
+    );
+  }
+
+  return page;
+}
+
+async function ensurePageLoaded(pageId) {
+  const page = await resolvePage(pageId);
+  if (!documentContext.loadedPageIds.has(pageId)) {
+    try {
+      await page.loadAsync();
+      documentContext.loadedPageIds.add(pageId);
+    } catch (error) {
+      throw new Error(
+        `PAGE_LOAD_FAILED: Could not load page ${pageId}: ${error.message}`
+      );
+    }
+  }
+  return page;
+}
+
+function getPageForNode(node) {
+  let current = node;
+  while (current) {
+    if (current.type === "PAGE") {
+      return current;
+    }
+    current = current.parent || null;
+  }
+  return null;
+}
+
+function validateExclusivePageScope(params) {
+  const hasPageId = Boolean(params && params.pageId);
+  const hasPageIds = Boolean(params && Array.isArray(params.pageIds));
+  if (hasPageId && hasPageIds) {
+    throw new Error("pageId and pageIds cannot be used together");
+  }
+}
+
+async function resolvePageScope(params, fallbackMode) {
+  validateExclusivePageScope(params || {});
+
+  if (params && params.pageId) {
+    return [await ensurePageLoaded(params.pageId)];
+  }
+
+  if (params && Array.isArray(params.pageIds)) {
+    const uniqueIds = Array.from(new Set(params.pageIds));
+    const pages = [];
+    for (const pageId of uniqueIds) {
+      pages.push(await ensurePageLoaded(pageId));
+    }
+    return pages;
+  }
+
+  if (fallbackMode === "all") {
+    const pages = [];
+    for (const page of figma.root.children) {
+      pages.push(await ensurePageLoaded(page.id));
+    }
+    return pages;
+  }
+
+  return [figma.currentPage];
+}
+
+async function resolveScanRoots(params) {
+  validateExclusivePageScope(params || {});
+  const hasPageScope = Boolean(
+    params && (params.pageId || Array.isArray(params.pageIds))
+  );
+
+  if (params && params.nodeId && hasPageScope) {
+    throw new Error("nodeId cannot be combined with pageId or pageIds");
+  }
+
+  if (params && params.nodeId) {
+    const node = await figma.getNodeByIdAsync(params.nodeId);
+    if (!node) {
+      throw new Error(`Node with ID ${params.nodeId} not found`);
+    }
+    return [node];
+  }
+
+  if (hasPageScope) {
+    return await resolvePageScope(params, "current");
+  }
+
+  throw new Error("Provide nodeId, pageId, or pageIds");
+}
+
+async function resolveCreationParent(params) {
+  const { parentId, pageId } = params || {};
+  const explicitPage = pageId ? await ensurePageLoaded(pageId) : null;
+
+  if (parentId) {
+    const parentNode = await figma.getNodeByIdAsync(parentId);
+    if (!parentNode) {
+      throw new Error(`Parent node not found with ID: ${parentId}`);
+    }
+    if (!("appendChild" in parentNode)) {
+      throw new Error(`Parent node does not support children: ${parentId}`);
+    }
+
+    if (explicitPage) {
+      const parentPage = getPageForNode(parentNode);
+      if (!parentPage || parentPage.id !== explicitPage.id) {
+        throw new Error(
+          `PARENT_PAGE_MISMATCH: Parent ${parentId} does not belong to page ${pageId}.`
+        );
+      }
+    }
+
+    return parentNode;
+  }
+
+  return explicitPage || figma.currentPage;
+}
 
 // Helper function for progress updates
 async function sendProgressUpdate(
@@ -127,7 +329,11 @@ function updateSettings(settings) {
 async function handleCommand(command, params) {
   switch (command) {
     case "get_document_info":
-      return await getDocumentInfo();
+      return await getDocumentInfo(params);
+    case "get_page_info":
+      return await getPageInfo(params);
+    case "switch_page":
+      return await switchPage(params);
     case "get_selection":
       return await getSelection();
     case "get_node_info":
@@ -269,30 +475,74 @@ async function handleCommand(command, params) {
 
 // Command implementations
 
-async function getDocumentInfo() {
-  await figma.currentPage.loadAsync();
+async function getDocumentInfo(params) {
+  const context = ensureDocumentContext(Boolean(params && params.refresh));
   const page = figma.currentPage;
+  const currentMetadata = context.pagesById.get(page.id);
+  const currentPageChildren = page.children;
+
   return {
     name: page.name,
     id: page.id,
     type: page.type,
-    children: page.children.map((node) => ({
+    children: currentPageChildren.map((node) => ({
       id: node.id,
       name: node.name,
       type: node.type,
     })),
+    contextRevision: context.revision,
     currentPage: {
       id: page.id,
       name: page.name,
-      childCount: page.children.length,
+      index: currentMetadata ? currentMetadata.index : -1,
+      childCount: currentPageChildren.length,
     },
-    pages: [
-      {
-        id: page.id,
-        name: page.name,
-        childCount: page.children.length,
-      },
-    ],
+    pages: figma.root.children.map((candidate, index) => ({
+      id: candidate.id,
+      name: candidate.name,
+      index,
+      isCurrent: candidate.id === page.id,
+    })),
+  };
+}
+
+async function getPageInfo(params) {
+  const pageId = params && params.pageId;
+  const page = await ensurePageLoaded(pageId);
+  const metadata = documentContext.pagesById.get(page.id);
+  const children = page.children;
+
+  return {
+    id: page.id,
+    name: page.name,
+    index: metadata ? metadata.index : -1,
+    childCount: children.length,
+    children: children.map((node) => ({
+      id: node.id,
+      name: node.name,
+      type: node.type,
+    })),
+    contextRevision: documentContext.revision,
+  };
+}
+
+async function switchPage(params) {
+  const pageId = params && params.pageId;
+  const page = await ensurePageLoaded(pageId);
+  const pageChanged = figma.currentPage.id !== page.id;
+
+  if (pageChanged) {
+    await figma.setCurrentPageAsync(page);
+  }
+
+  documentContext.currentPageIdAtRefresh = figma.currentPage.id;
+  documentContext.loadedPageIds.add(figma.currentPage.id);
+
+  return {
+    success: true,
+    pageId: page.id,
+    pageName: page.name,
+    pageChanged,
   };
 }
 
@@ -686,6 +936,7 @@ async function createRectangle(params) {
     height = 100,
     name = "Rectangle",
     parentId,
+    pageId,
   } = params || {};
 
   const rect = figma.createRectangle();
@@ -694,19 +945,8 @@ async function createRectangle(params) {
   rect.resize(width, height);
   rect.name = name;
 
-  // If parentId is provided, append to that node, otherwise append to current page
-  if (parentId) {
-    const parentNode = await figma.getNodeByIdAsync(parentId);
-    if (!parentNode) {
-      throw new Error(`Parent node not found with ID: ${parentId}`);
-    }
-    if (!("appendChild" in parentNode)) {
-      throw new Error(`Parent node does not support children: ${parentId}`);
-    }
-    parentNode.appendChild(rect);
-  } else {
-    figma.currentPage.appendChild(rect);
-  }
+  const targetParent = await resolveCreationParent({ parentId, pageId });
+  targetParent.appendChild(rect);
 
   return {
     id: rect.id,
@@ -727,6 +967,7 @@ async function createFrame(params) {
     height = 100,
     name = "Frame",
     parentId,
+    pageId,
     fillColor,
     strokeColor,
     strokeWeight,
@@ -805,19 +1046,8 @@ async function createFrame(params) {
     frame.strokeWeight = strokeWeight;
   }
 
-  // If parentId is provided, append to that node, otherwise append to current page
-  if (parentId) {
-    const parentNode = await figma.getNodeByIdAsync(parentId);
-    if (!parentNode) {
-      throw new Error(`Parent node not found with ID: ${parentId}`);
-    }
-    if (!("appendChild" in parentNode)) {
-      throw new Error(`Parent node does not support children: ${parentId}`);
-    }
-    parentNode.appendChild(frame);
-  } else {
-    figma.currentPage.appendChild(frame);
-  }
+  const targetParent = await resolveCreationParent({ parentId, pageId });
+  targetParent.appendChild(frame);
 
   return {
     id: frame.id,
@@ -845,6 +1075,7 @@ async function createText(params) {
     fontColor = { r: 0, g: 0, b: 0, a: 1 }, // Default to black
     name = "",
     parentId,
+    pageId,
   } = params || {};
 
   // Map common font weights to Figma font styles
@@ -901,19 +1132,8 @@ async function createText(params) {
   };
   textNode.fills = [paintStyle];
 
-  // If parentId is provided, append to that node, otherwise append to current page
-  if (parentId) {
-    const parentNode = await figma.getNodeByIdAsync(parentId);
-    if (!parentNode) {
-      throw new Error(`Parent node not found with ID: ${parentId}`);
-    }
-    if (!("appendChild" in parentNode)) {
-      throw new Error(`Parent node does not support children: ${parentId}`);
-    }
-    parentNode.appendChild(textNode);
-  } else {
-    figma.currentPage.appendChild(textNode);
-  }
+  const targetParent = await resolveCreationParent({ parentId, pageId });
+  targetParent.appendChild(textNode);
 
   return {
     id: textNode.id,
@@ -1166,6 +1386,7 @@ async function createSection(params) {
     width = 100,
     height = 100,
     name = "Section",
+    pageId,
   } = params || {};
 
   const section = figma.createSection();
@@ -1174,6 +1395,9 @@ async function createSection(params) {
   section.y = y;
   section.resizeWithoutConstraints(width, height);
 
+  const targetParent = await resolveCreationParent({ pageId });
+  targetParent.appendChild(section);
+
   return {
     id: section.id,
     name: section.name,
@@ -1181,6 +1405,7 @@ async function createSection(params) {
     y: section.y,
     width: section.width,
     height: section.height,
+    parentId: section.parent ? section.parent.id : undefined,
   };
 }
 
@@ -1374,7 +1599,7 @@ async function getStyles() {
 
 async function getLocalComponents(params) {
   const commandId = (params && params.commandId) || generateCommandId();
-  const pages = figma.root.children;
+  const pages = await resolvePageScope(params || {}, "all");
   const totalPages = pages.length;
 
   await sendProgressUpdate(
@@ -1392,8 +1617,6 @@ async function getLocalComponents(params) {
 
   for (var i = 0; i < totalPages; i++) {
     var page = pages[i];
-    await page.loadAsync();
-
     var pageComponents = page.findAllWithCriteria({ types: ["COMPONENT"] });
 
     for (var j = 0; j < pageComponents.length; j++) {
@@ -1402,6 +1625,8 @@ async function getLocalComponents(params) {
         id: component.id,
         name: component.name,
         key: "key" in component ? component.key : null,
+        pageId: page.id,
+        pageName: page.name,
       });
     }
 
@@ -1413,7 +1638,13 @@ async function getLocalComponents(params) {
       progress,
       totalPages,
       i + 1,
-      "Scanned " + page.name + ": " + pageComponents.length + " components (total so far: " + allComponents.length + ")",
+      "Scanned " +
+        page.name +
+        ": " +
+        pageComponents.length +
+        " components (total so far: " +
+        allComponents.length +
+        ")",
       null
     );
   }
@@ -1425,7 +1656,11 @@ async function getLocalComponents(params) {
     100,
     totalPages,
     totalPages,
-    "Found " + allComponents.length + " components across " + totalPages + " pages",
+    "Found " +
+      allComponents.length +
+      " components across " +
+      totalPages +
+      " pages",
     null
   );
 
@@ -1455,7 +1690,14 @@ async function getLocalComponents(params) {
 // }
 
 async function createComponentInstance(params) {
-  const { componentKey, componentId, x = 0, y = 0, parentId } = params || {};
+  const {
+    componentKey,
+    componentId,
+    x = 0,
+    y = 0,
+    parentId,
+    pageId,
+  } = params || {};
 
   if (!componentKey && !componentId) {
     throw new Error("Missing componentKey or componentId parameter. Use componentId for local components (from get_local_components), or componentKey for published library components.");
@@ -1483,16 +1725,8 @@ async function createComponentInstance(params) {
     instance.x = x;
     instance.y = y;
 
-    if (parentId) {
-      const parent = await figma.getNodeByIdAsync(parentId);
-      if (parent && "appendChild" in parent) {
-        parent.appendChild(instance);
-      } else {
-        figma.currentPage.appendChild(instance);
-      }
-    } else {
-      figma.currentPage.appendChild(instance);
-    }
+    const targetParent = await resolveCreationParent({ parentId, pageId });
+    targetParent.appendChild(instance);
 
     const mainComponent = await instance.getMainComponentAsync();
 
@@ -1504,9 +1738,18 @@ async function createComponentInstance(params) {
       width: instance.width,
       height: instance.height,
       mainComponentId: mainComponent ? mainComponent.id : undefined,
+      parentId: instance.parent ? instance.parent.id : undefined,
     };
   } catch (error) {
-    throw new Error(`Error creating component instance: ${error.message}`);
+    const message = error && error.message ? error.message : String(error);
+    if (
+      message.startsWith("PAGE_NOT_FOUND:") ||
+      message.startsWith("PAGE_LOAD_FAILED:") ||
+      message.startsWith("PARENT_PAGE_MISMATCH:")
+    ) {
+      throw error;
+    }
+    throw new Error(`Error creating component instance: ${message}`);
   }
 }
 
@@ -1989,31 +2232,16 @@ async function cloneNode(params) {
 }
 
 async function scanTextNodes(params) {
-  console.log(`Starting to scan text nodes from node ID: ${params.nodeId}`);
   const {
-    nodeId,
     useChunking = true,
     chunkSize = 10,
     commandId = generateCommandId(),
   } = params || {};
+  const roots = await resolveScanRoots(params || {});
+  const rootIds = roots.map((root) => root.id);
+  const rootLabel = roots.map((root) => root.name || root.id).join(", ");
 
-  const node = await figma.getNodeByIdAsync(nodeId);
-
-  if (!node) {
-    console.error(`Node with ID ${nodeId} not found`);
-    // Send error progress update
-    sendProgressUpdate(
-      commandId,
-      "scan_text_nodes",
-      "error",
-      0,
-      0,
-      0,
-      `Node with ID ${nodeId} not found`,
-      { error: `Node not found: ${nodeId}` }
-    );
-    throw new Error(`Node with ID ${nodeId} not found`);
-  }
+  console.log(`Starting to scan text nodes from roots: ${rootLabel}`);
 
   // If chunking is not enabled, use the original implementation
   if (!useChunking) {
@@ -2027,11 +2255,13 @@ async function scanTextNodes(params) {
         0,
         1, // Not known yet how many nodes there are
         0,
-        `Starting scan of node "${node.name || nodeId}" without chunking`,
+        `Starting scan of roots "${rootLabel}" without chunking`,
         null
       );
 
-      await findTextNodes(node, [], 0, textNodes);
+      for (const root of roots) {
+        await findTextNodes(root, [], 0, textNodes);
+      }
 
       // Send completed progress update
       sendProgressUpdate(
@@ -2050,6 +2280,7 @@ async function scanTextNodes(params) {
         message: `Scanned ${textNodes.length} text nodes.`,
         count: textNodes.length,
         textNodes: textNodes,
+        rootIds,
         commandId,
       };
     } catch (error) {
@@ -2085,11 +2316,13 @@ async function scanTextNodes(params) {
     0,
     0, // Not known yet how many nodes there are
     0,
-    `Starting chunked scan of node "${node.name || nodeId}"`,
+    `Starting chunked scan of roots "${rootLabel}"`,
     { chunkSize }
   );
 
-  await collectNodesToProcess(node, [], 0, nodesToProcess);
+  for (const root of roots) {
+    await collectNodesToProcess(root, [], 0, nodesToProcess);
+  }
 
   const totalNodes = nodesToProcess.length;
   console.log(`Found ${totalNodes} total nodes to process`);
@@ -2219,6 +2452,7 @@ async function scanTextNodes(params) {
     processedNodes: processedNodes,
     chunks: chunksProcessed,
     textNodes: allTextNodes,
+    rootIds,
     commandId,
   };
 }
@@ -2881,41 +3115,34 @@ async function setAnnotation(params) {
  * @returns {Object} - Object containing found nodes
  */
 async function scanNodesByTypes(params) {
-  console.log(`Starting to scan nodes by types from node ID: ${params.nodeId}`);
-  const { nodeId, types = [] } = params || {};
+  const { types = [] } = params || {};
 
   if (!types || types.length === 0) {
     throw new Error("No types specified to search for");
   }
 
-  const node = await figma.getNodeByIdAsync(nodeId);
+  const roots = await resolveScanRoots(params || {});
+  const rootIds = roots.map((root) => root.id);
+  const rootLabel = roots.map((root) => root.name || root.id).join(", ");
+  console.log(`Starting to scan nodes by types from roots: ${rootLabel}`);
 
-  if (!node) {
-    throw new Error(`Node with ID ${nodeId} not found`);
-  }
-
-  // Simple implementation without chunking
   const matchingNodes = [];
-
-  // Send a single progress update to notify start
   const commandId = generateCommandId();
   sendProgressUpdate(
     commandId,
     "scan_nodes_by_types",
     "started",
     0,
-    1,
+    roots.length,
     0,
-    `Starting scan of node "${node.name || nodeId}" for types: ${types.join(
-      ", "
-    )}`,
+    `Starting scan of roots "${rootLabel}" for types: ${types.join(", ")}`,
     null
   );
 
-  // Recursively find nodes with specified types
-  await findNodesByTypes(node, types, matchingNodes);
+  for (const root of roots) {
+    await findNodesByTypes(root, types, matchingNodes);
+  }
 
-  // Send completion update
   sendProgressUpdate(
     commandId,
     "scan_nodes_by_types",
@@ -2933,6 +3160,7 @@ async function scanNodesByTypes(params) {
     count: matchingNodes.length,
     matchingNodes: matchingNodes,
     searchedTypes: types,
+    rootIds,
   };
 }
 
@@ -4283,17 +4511,28 @@ async function setFocus(params) {
     throw new Error(`Node with ID ${params.nodeId} not found`);
   }
 
-  // Set selection to the node
+  const page = getPageForNode(node);
+  if (!page) {
+    throw new Error(`PAGE_NOT_FOUND: Node ${params.nodeId} has no owning page.`);
+  }
+
+  await ensurePageLoaded(page.id);
+  const pageChanged = figma.currentPage.id !== page.id;
+  if (pageChanged) {
+    await figma.setCurrentPageAsync(page);
+  }
+
   figma.currentPage.selection = [node];
-  
-  // Scroll and zoom to show the node in viewport
   figma.viewport.scrollAndZoomIntoView([node]);
 
   return {
     success: true,
     name: node.name,
     id: node.id,
-    message: `Focused on node "${node.name}"`
+    pageId: page.id,
+    pageName: page.name,
+    pageChanged,
+    message: `Focused on node "${node.name}"`,
   };
 }
 
@@ -4307,10 +4546,9 @@ async function setSelections(params) {
     throw new Error("nodeIds array cannot be empty");
   }
 
-  // Get all valid nodes
   const nodes = [];
   const notFoundIds = [];
-  
+
   for (const nodeId of params.nodeIds) {
     const node = await figma.getNodeByIdAsync(nodeId);
     if (node) {
@@ -4321,25 +4559,56 @@ async function setSelections(params) {
   }
 
   if (nodes.length === 0) {
-    throw new Error(`No valid nodes found for the provided IDs: ${params.nodeIds.join(', ')}`);
+    throw new Error(
+      `No valid nodes found for the provided IDs: ${params.nodeIds.join(", ")}`
+    );
   }
 
-  // Set selection to the nodes
+  const pageIds = new Set();
+  const pageById = new Map();
+  for (const node of nodes) {
+    const page = getPageForNode(node);
+    if (!page) {
+      throw new Error(`PAGE_NOT_FOUND: Node ${node.id} has no owning page.`);
+    }
+    pageIds.add(page.id);
+    pageById.set(page.id, page);
+  }
+
+  if (pageIds.size > 1) {
+    throw new Error(
+      `CROSS_PAGE_SELECTION_NOT_SUPPORTED: Nodes belong to pages ${Array.from(
+        pageIds
+      ).join(", ")}.`
+    );
+  }
+
+  const pageId = Array.from(pageIds)[0];
+  const page = pageById.get(pageId);
+  await ensurePageLoaded(pageId);
+  const pageChanged = figma.currentPage.id !== pageId;
+  if (pageChanged) {
+    await figma.setCurrentPageAsync(page);
+  }
+
   figma.currentPage.selection = nodes;
-  
-  // Scroll and zoom to show all nodes in viewport
   figma.viewport.scrollAndZoomIntoView(nodes);
 
-  const selectedNodes = nodes.map(node => ({
+  const selectedNodes = nodes.map((node) => ({
     name: node.name,
-    id: node.id
+    id: node.id,
   }));
 
   return {
     success: true,
     count: nodes.length,
-    selectedNodes: selectedNodes,
-    notFoundIds: notFoundIds,
-    message: `Selected ${nodes.length} nodes${notFoundIds.length > 0 ? ` (${notFoundIds.length} not found)` : ''}`
+    selectedNodes,
+    notFoundIds,
+    pageId: page.id,
+    pageName: page.name,
+    pageChanged,
+    message: `Selected ${nodes.length} nodes${
+      notFoundIds.length > 0 ? ` (${notFoundIds.length} not found)` : ""
+    }`,
   };
 }

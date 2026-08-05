@@ -107,6 +107,31 @@ bun socket
 4. Connect the plugin to the WebSocket server by joining a channel using `join_channel`
 5. Use Cursor to communicate with Figma using the MCP tools
 
+## Working Across Figma Pages
+
+1. Join the plugin channel.
+2. Call `get_document_info` once and retain the returned page IDs for the current task.
+3. Pass a stored `pageId` to `get_page_info`, page-scoped search tools, or creation tools.
+4. Page-scoped reads and writes load pages internally and keep the user's visible page unchanged.
+5. Use `switch_page` only when the user explicitly wants to navigate.
+6. Use `get_document_info({ refresh: true })` after pages are added, removed, reordered, or renamed.
+
+Example:
+
+```text
+get_document_info()
+get_local_components({ pageId: "BUTTONS_PAGE_ID" })
+create_component_instance({
+  componentId: "BUTTON_COMPONENT_ID",
+  pageId: "WORKSPACE_PAGE_ID",
+  x: 100,
+  y: 100
+})
+set_focus({ nodeId: "NEW_INSTANCE_ID" })
+```
+
+The first three operations do not change the visible Figma page. `set_focus` changes the page only when required to show the target node.
+
 ## Local Development Setup
 
 To develop, update your mcp config to direct to your local directory.
@@ -128,13 +153,15 @@ The MCP server provides the following tools for interacting with Figma:
 
 ### Document & Selection
 
-- `get_document_info` - Get information about the current Figma document
-- `get_selection` - Get information about the current selection
-- `read_my_design` - Get detailed node information about the current selection without parameters
-- `get_node_info` - Get detailed information about a specific node
-- `get_nodes_info` - Get detailed information about multiple nodes by providing an array of node IDs
-- `set_focus` - Set focus on a specific node by selecting it and scrolling viewport to it
-- `set_selections` - Set selection to multiple nodes and scroll viewport to show them
+- `get_document_info` - Return the current page summary plus all page IDs, names, order, and current-page flags. Other pages are not loaded.
+- `get_page_info` - Load one page internally and return its top-level nodes without changing the visible Figma page.
+- `switch_page` - Explicitly change the visible Figma Desktop page.
+- `get_selection` - Get information about the current selection.
+- `read_my_design` - Get detailed node information about the current selection without parameters.
+- `get_node_info` - Get detailed information about a specific node.
+- `get_nodes_info` - Get detailed information about multiple nodes by providing an array of node IDs.
+- `set_focus` - Focus a node and switch pages only when the node belongs to another page.
+- `set_selections` - Select nodes from one page; cross-page selections are rejected.
 
 ### Annotations
 
