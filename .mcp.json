@@ -1,10 +1,10 @@
 {
   "mcpServers": {
-    "TalkToFigma": {
+    "lazy-figma-mcp": {
       "command": "bun",
       "args": [
         "run",
-        "dist/server.js"
+        "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js"
       ]
     }
   }

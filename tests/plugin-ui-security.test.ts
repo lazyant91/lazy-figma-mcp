@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 const pluginRoot = new URL(
-  "../src/cursor_mcp_plugin/",
+  "../src/plugin/",
   import.meta.url
 );
 

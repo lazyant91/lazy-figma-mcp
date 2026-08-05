@@ -22,14 +22,14 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   mod
 ));
 
-// src/talk_to_figma_mcp/server.ts
+// src/mcp_server/server.ts
 var import_mcp = require("@modelcontextprotocol/sdk/server/mcp.js");
 var import_stdio = require("@modelcontextprotocol/sdk/server/stdio.js");
 var import_zod3 = require("zod");
 var import_ws = __toESM(require("ws"), 1);
 var import_node_crypto = require("crypto");
 
-// src/talk_to_figma_mcp/page-contract.ts
+// src/mcp_server/page-contract.ts
 var import_zod = require("zod");
 var pageIdField = import_zod.z.string().min(1).describe("Figma page ID from get_document_info");
 var pageIdsField = import_zod.z.array(pageIdField).min(1).optional().describe("Specific Figma page IDs to scan");
@@ -49,10 +49,10 @@ function assertExclusivePageScope(input) {
   }
 }
 
-// src/talk_to_figma_mcp/security-contract.ts
+// src/mcp_server/security-contract.ts
 var import_zod2 = require("zod");
 
-// src/talk_to_figma_mcp/channel-security.ts
+// src/mcp_server/channel-security.ts
 var MAX_TRANSPORT_PAYLOAD_BYTES = 14 * 1024 * 1024;
 var CHANNEL_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 function isValidChannelName(value) {
@@ -63,7 +63,7 @@ function maskChannel(channel) {
   return `${channel.slice(0, 4)}\u2026${channel.slice(-2)}`;
 }
 
-// src/talk_to_figma_mcp/security-contract.ts
+// src/mcp_server/security-contract.ts
 var MCP_WEBSOCKET_MAX_PAYLOAD_BYTES = MAX_TRANSPORT_PAYLOAD_BYTES;
 var channelField = import_zod2.z.string().refine(isValidChannelName, {
   message: "Channel must be 8-64 characters using letters, numbers, _ or -."
@@ -92,7 +92,7 @@ function summarizeMcpMessage(value) {
   ].filter(Boolean).join(" ");
 }
 
-// src/talk_to_figma_mcp/image-security.ts
+// src/mcp_server/image-security.ts
 var import_promises = require("dns/promises");
 var import_promises2 = require("fs/promises");
 var import_node_net = require("net");
@@ -264,7 +264,7 @@ async function fetchRemoteImage(input, resolver = defaultResolver, fetchImpl = f
   throw new Error("Image URL exceeded the redirect limit.");
 }
 
-// src/talk_to_figma_mcp/server.ts
+// src/mcp_server/server.ts
 var debugLoggingEnabled = process.env.FIGMA_MCP_DEBUG === "1";
 var logger = {
   info: (message) => process.stderr.write(`[INFO] ${message}
@@ -284,7 +284,7 @@ var ws = null;
 var pendingRequests = /* @__PURE__ */ new Map();
 var currentChannel = null;
 var server = new import_mcp.McpServer({
-  name: "TalkToFigmaMCP",
+  name: "LazyFigmaMCP",
   version: "1.0.0"
 });
 var args = process.argv.slice(2);

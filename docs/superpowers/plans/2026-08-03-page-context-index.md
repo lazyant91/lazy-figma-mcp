@@ -15,7 +15,7 @@
 - 원래 작업공간의 `feature/page-context-index` 브랜치와 커밋 `9fd4002e94eb28584f6c556370391ed0092ff7ff`는 다른 작업으로 간주해 수정·전환·병합하지 않는다.
 - 구현 브랜치는 `feat/page-context-index`를 유지하고 기본 브랜치에 직접 커밋하지 않는다.
 - 시작 기준 SHA는 `ddd90f3a6d454ea0b2fc29f1b084f50fd062b880`이며 승인된 설계 커밋 `eafb24b51fff84a35a0fe024e42fe7d175801a30`과 `docs/superpowers/specs/2026-08-03-page-context-index-design.md`를 기준으로 구현한다.
-- `src/cursor_mcp_plugin/manifest.json`의 `documentAccess: "dynamic-page"`를 유지한다.
+- `src/plugin/manifest.json`의 `documentAccess: "dynamic-page"`를 유지한다.
 - 플러그인 `code.js` 직접 실행 구조와 `main: "code.js"`를 유지하며 새 번들러나 플러그인 빌드 파이프라인을 도입하지 않는다.
 - 초기 페이지 인덱스는 ID, 이름, 순서, 현재 페이지 여부만 수집하고 다른 페이지의 `children`을 읽거나 `loadAsync()`를 호출하지 않는다.
 - 페이지 내부 탐색은 요청된 페이지에서만 수행하고, 기본 조회·검색·생성은 Figma Desktop의 현재 화면을 전환하지 않는다.
@@ -33,7 +33,7 @@
 ## File Structure
 
 - Create: `tests/helpers/figma-plugin-harness.ts`
-  - 실제 `src/cursor_mcp_plugin/code.js`를 Node `vm` 컨텍스트에서 실행한다.
+  - 실제 `src/plugin/code.js`를 Node `vm` 컨텍스트에서 실행한다.
   - 모킹된 `figma`, 페이지, 노드, 생성 API와 호출 기록을 제공한다.
   - 테스트가 `handleCommand()`를 호출해 실제 디스패처와 구현을 검증하게 한다.
 - Create: `tests/page-context.test.ts`
@@ -44,15 +44,15 @@
   - `pageId`, `parentId`, 현재 페이지 우선순위와 불일치 오류를 검증한다.
 - Create: `tests/page-focus-selection.test.ts`
   - 다른 페이지 포커스, 단일 페이지 선택, 교차 페이지 선택 거부를 검증한다.
-- Create: `src/talk_to_figma_mcp/page-contract.ts`
+- Create: `src/mcp_server/page-contract.ts`
   - MCP 도구에서 재사용하는 Zod raw shape와 페이지 범위 입력 검증을 제공한다.
 - Create: `tests/server-page-contract.test.ts`
   - 서버 측 페이지 입력 스키마와 충돌 검증을 단위 테스트한다.
 - Modify: `package.json`
   - `test` 스크립트를 추가한다.
-- Modify: `src/cursor_mcp_plugin/code.js`
+- Modify: `src/plugin/code.js`
   - 페이지 컨텍스트, 공통 페이지 해석, 페이지 도구, 범위 검색, 대상 생성, 포커스·선택을 구현한다.
-- Modify: `src/talk_to_figma_mcp/server.ts`
+- Modify: `src/mcp_server/server.ts`
   - MCP 도구, 스키마, 명령 타입, 파라미터 타입, 설명과 결과 메시지를 확장한다.
 - Modify: `README.md`
   - 권장 페이지 인덱스 흐름과 화면 전환 정책을 문서화한다.
@@ -67,7 +67,7 @@
 - Modify: `package.json:12-22`
 
 **Interfaces:**
-- Consumes: `src/cursor_mcp_plugin/code.js`의 전역 함수 선언과 `handleCommand(command, params)`.
+- Consumes: `src/plugin/code.js`의 전역 함수 선언과 `handleCommand(command, params)`.
 - Produces: `createPluginHarness(options)`와 `PluginHarness.call(command, params)`.
 
 - [ ] **Step 1: `package.json`에 테스트 스크립트를 추가한다**
@@ -239,7 +239,7 @@ export function createPluginHarness(options: HarnessOptions): PluginHarness {
     Uint8Array,
   });
   const code = readFileSync(
-    resolve(process.cwd(), "src/cursor_mcp_plugin/code.js"),
+    resolve(process.cwd(), "src/plugin/code.js"),
     "utf8"
   );
   vm.runInContext(code, context, { filename: "code.js" });
@@ -316,7 +316,7 @@ git commit -m "test: add Figma plugin command harness"
 ### Task 2: 페이지 컨텍스트 인덱스와 `get_document_info` 확장
 
 **Files:**
-- Modify: `src/cursor_mcp_plugin/code.js:4-10, 130-300`
+- Modify: `src/plugin/code.js:4-10, 130-300`
 - Create: `tests/page-context.test.ts`
 
 **Interfaces:**
@@ -382,7 +382,7 @@ Expected: FAIL because `pages` contains only the current page and `contextRevisi
 
 - [ ] **Step 3: 플러그인 상태 옆에 세션 페이지 컨텍스트를 추가한다**
 
-`src/cursor_mcp_plugin/code.js`의 `state` 다음에 추가한다.
+`src/plugin/code.js`의 `state` 다음에 추가한다.
 
 ```javascript
 const documentContext = {
@@ -594,7 +594,7 @@ Expected: all tests PASS, duplicate normalized names retain both IDs, and non-cu
 - [ ] **Step 9: 페이지 컨텍스트 코어를 커밋한다**
 
 ```bash
-git add src/cursor_mcp_plugin/code.js tests/page-context.test.ts
+git add src/plugin/code.js tests/page-context.test.ts
 git commit -m "feat: index Figma page metadata"
 ```
 
@@ -603,7 +603,7 @@ git commit -m "feat: index Figma page metadata"
 ### Task 3: `get_page_info`와 `switch_page` 플러그인 명령 추가
 
 **Files:**
-- Modify: `src/cursor_mcp_plugin/code.js:130-320`
+- Modify: `src/plugin/code.js:130-320`
 - Modify: `tests/page-context.test.ts`
 
 **Interfaces:**
@@ -739,7 +739,7 @@ Expected: all tests PASS.
 - [ ] **Step 8: 페이지 도구를 커밋한다**
 
 ```bash
-git add src/cursor_mcp_plugin/code.js tests/page-context.test.ts
+git add src/plugin/code.js tests/page-context.test.ts
 git commit -m "feat: add page info and page switching commands"
 ```
 
@@ -748,7 +748,7 @@ git commit -m "feat: add page info and page switching commands"
 ### Task 4: 페이지 범위 검색 구현
 
 **Files:**
-- Modify: `src/cursor_mcp_plugin/code.js:1375-1445, 1980-2260, 2700-2810`
+- Modify: `src/plugin/code.js:1375-1445, 1980-2260, 2700-2810`
 - Create: `tests/page-scoped-search.test.ts`
 
 **Interfaces:**
@@ -976,7 +976,7 @@ Expected: all tests PASS.
 - [ ] **Step 11: 페이지 범위 검색을 커밋한다**
 
 ```bash
-git add src/cursor_mcp_plugin/code.js tests/page-scoped-search.test.ts
+git add src/plugin/code.js tests/page-scoped-search.test.ts
 git commit -m "feat: add page-scoped Figma searches"
 ```
 
@@ -985,7 +985,7 @@ git commit -m "feat: add page-scoped Figma searches"
 ### Task 5: 대상 페이지 생성과 부모 페이지 검증
 
 **Files:**
-- Modify: `src/cursor_mcp_plugin/code.js:681-930, 1162-1215, 1457-1510`
+- Modify: `src/plugin/code.js:681-930, 1162-1215, 1457-1510`
 - Create: `tests/page-targeted-creation.test.ts`
 - Modify: `tests/helpers/figma-plugin-harness.ts`
 
@@ -1245,7 +1245,7 @@ Expected: all tests PASS.
 - [ ] **Step 11: 대상 페이지 생성을 커밋한다**
 
 ```bash
-git add src/cursor_mcp_plugin/code.js tests/helpers/figma-plugin-harness.ts tests/page-targeted-creation.test.ts
+git add src/plugin/code.js tests/helpers/figma-plugin-harness.ts tests/page-targeted-creation.test.ts
 git commit -m "feat: create nodes on explicit Figma pages"
 ```
 
@@ -1254,7 +1254,7 @@ git commit -m "feat: create nodes on explicit Figma pages"
 ### Task 6: 다른 페이지 포커스와 단일 페이지 선택
 
 **Files:**
-- Modify: `src/cursor_mcp_plugin/code.js:4276-4345`
+- Modify: `src/plugin/code.js:4276-4345`
 - Create: `tests/page-focus-selection.test.ts`
 
 **Interfaces:**
@@ -1420,7 +1420,7 @@ Expected: all tests PASS.
 - [ ] **Step 8: 포커스·선택 변경을 커밋한다**
 
 ```bash
-git add src/cursor_mcp_plugin/code.js tests/page-focus-selection.test.ts
+git add src/plugin/code.js tests/page-focus-selection.test.ts
 git commit -m "feat: make focus and selection page aware"
 ```
 
@@ -1429,9 +1429,9 @@ git commit -m "feat: make focus and selection page aware"
 ### Task 7: MCP 페이지 계약과 서버 도구 확장
 
 **Files:**
-- Create: `src/talk_to_figma_mcp/page-contract.ts`
+- Create: `src/mcp_server/page-contract.ts`
 - Create: `tests/server-page-contract.test.ts`
-- Modify: `src/talk_to_figma_mcp/server.ts:80-130, 350-580, 960-990, 1200-1230, 1990-2120, 2460-2535, 2610-2835, 3190-3235`
+- Modify: `src/mcp_server/server.ts:80-130, 350-580, 960-990, 1200-1230, 1990-2120, 2460-2535, 2610-2835, 3190-3235`
 
 **Interfaces:**
 - Consumes: 플러그인 명령 `get_document_info`, `get_page_info`, `switch_page`, 범위 검색, 페이지 대상 생성, 페이지 인식 포커스·선택.
@@ -1449,7 +1449,7 @@ import {
   pageIdShape,
   pageScopeShape,
   assertExclusivePageScope,
-} from "../src/talk_to_figma_mcp/page-contract";
+} from "../src/mcp_server/page-contract";
 
 describe("server page contract", () => {
   test("accepts optional document refresh", () => {
@@ -1482,7 +1482,7 @@ Expected: FAIL because `page-contract.ts` does not exist.
 
 - [ ] **Step 3: 서버 페이지 계약 모듈을 작성한다**
 
-`src/talk_to_figma_mcp/page-contract.ts`:
+`src/mcp_server/page-contract.ts`:
 
 ```typescript
 import { z } from "zod";
@@ -1757,7 +1757,7 @@ Expected: exit code `0`; TypeScript와 tsup 오류 없음.
 - [ ] **Step 14: MCP 서버 확장을 커밋한다**
 
 ```bash
-git add src/talk_to_figma_mcp/page-contract.ts src/talk_to_figma_mcp/server.ts tests/server-page-contract.test.ts
+git add src/mcp_server/page-contract.ts src/mcp_server/server.ts tests/server-page-contract.test.ts
 git commit -m "feat: expose page-aware MCP tools"
 ```
 
@@ -1767,7 +1767,7 @@ git commit -m "feat: expose page-aware MCP tools"
 
 **Files:**
 - Modify: `README.md:110-260`
-- Modify: `src/talk_to_figma_mcp/server.ts`의 `design_strategy` prompt
+- Modify: `src/mcp_server/server.ts`의 `design_strategy` prompt
 - Test: all files under `tests/`
 
 **Interfaces:**
@@ -1865,7 +1865,7 @@ Expected: no output and exit code `0`.
 - [ ] **Step 8: 구현 문서와 종합 검증 변경을 커밋한다**
 
 ```bash
-git add README.md src/talk_to_figma_mcp/server.ts
+git add README.md src/mcp_server/server.ts
 git commit -m "docs: explain page-aware Figma workflow"
 ```
 
@@ -1903,7 +1903,7 @@ bun socket
 bun run dist/server.js
 ```
 
-Figma Desktop에서 `src/cursor_mcp_plugin/manifest.json`으로 연결한 개발 플러그인을 실행하고 동일 채널에 참가한다.
+Figma Desktop에서 `src/plugin/manifest.json`으로 연결한 개발 플러그인을 실행하고 동일 채널에 참가한다.
 
 - [ ] **Step 4: 초기 페이지 인덱스와 화면 유지 여부를 검증한다**
 

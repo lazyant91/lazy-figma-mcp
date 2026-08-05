@@ -1,4 +1,4 @@
-// This is the main code file for the Cursor MCP Figma plugin
+// Main runtime for the Lazy Figma MCP development plugin.
 // It handles Figma API commands
 
 // Plugin state

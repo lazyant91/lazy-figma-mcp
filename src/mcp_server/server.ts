@@ -96,7 +96,7 @@ let currentChannel: string | null = null;
 
 // Create MCP server
 const server = new McpServer({
-  name: "TalkToFigmaMCP",
+  name: "LazyFigmaMCP",
   version: "1.0.0",
 });
 

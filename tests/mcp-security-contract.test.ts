@@ -3,7 +3,7 @@ import { z } from "zod";
 import {
   channelShape,
   summarizeMcpMessage,
-} from "../src/talk_to_figma_mcp/security-contract";
+} from "../src/mcp_server/security-contract";
 
 describe("MCP security contract", () => {
   test("uses the same bounded channel format as the relay", () => {

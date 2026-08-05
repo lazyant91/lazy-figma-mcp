@@ -203,7 +203,7 @@ export function createPluginHarness(options: HarnessOptions): PluginHarness {
     Uint8Array,
   });
   const code = readFileSync(
-    resolve(process.cwd(), "src/cursor_mcp_plugin/code.js"),
+    resolve(process.cwd(), "src/plugin/code.js"),
     "utf8"
   );
   vm.runInContext(code, context, { filename: "code.js" });

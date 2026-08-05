@@ -2,7 +2,7 @@ import {
   isValidChannelName,
   maskChannel,
   MAX_TRANSPORT_PAYLOAD_BYTES,
-} from "./talk_to_figma_mcp/channel-security.js";
+} from "./mcp_server/channel-security.js";
 
 export { isValidChannelName, maskChannel };
 

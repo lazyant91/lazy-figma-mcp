@@ -5,7 +5,7 @@ import {
   documentInfoShape,
   pageIdShape,
   pageScopeShape,
-} from "../src/talk_to_figma_mcp/page-contract";
+} from "../src/mcp_server/page-contract";
 
 describe("server page contract", () => {
   test("accepts optional document refresh", () => {

@@ -1,0 +1,115 @@
+﻿import { describe, expect, test } from "bun:test";
+
+const root = new URL("../", import.meta.url);
+
+async function read(path: string): Promise<string> {
+  return await Bun.file(new URL(path, root)).text();
+}
+
+async function exists(path: string): Promise<boolean> {
+  return await Bun.file(new URL(path, root)).exists();
+}
+
+describe("Lazy Figma MCP project contract", () => {
+  test("uses the canonical source directories", async () => {
+    expect(await exists("src/plugin/manifest.json")).toBe(true);
+    expect(await exists("src/mcp_server/server.ts")).toBe(true);
+    expect(await exists("src/cursor_mcp_plugin/manifest.json")).toBe(false);
+    expect(await exists("src/talk_to_figma_mcp/server.ts")).toBe(false);
+
+    const tsup = await read("tsup.config.ts");
+    const rootPackage = JSON.parse(await read("package.json"));
+    expect(tsup).toContain("src/mcp_server/server.ts");
+    expect(rootPackage.scripts["security:audit"]).toContain("src/mcp_server");
+  });
+
+  test("uses the Lazy Figma MCP identity", async () => {
+    const rootPackage = JSON.parse(await read("package.json"));
+    const nestedPackage = JSON.parse(await read("src/mcp_server/package.json"));
+    const manifest = JSON.parse(await read("src/plugin/manifest.json"));
+    const server = await read("src/mcp_server/server.ts");
+    const rootLock = await read("bun.lock");
+    const nestedLock = await read("src/mcp_server/bun.lock");
+
+    expect(rootPackage.name).toBe("lazy-figma-mcp");
+    expect(rootPackage.description).toBe("Lazy Figma MCP");
+    expect(rootPackage.bin).toEqual({ "lazy-figma-mcp": "dist/server.js" });
+    expect(nestedPackage.name).toBe("lazy-figma-mcp-server");
+    expect(nestedPackage.description).toBe(
+      "Local MCP server for Lazy Figma MCP"
+    );
+    expect(manifest.name).toBe("Lazy Figma MCP");
+    expect(server).toContain('name: "LazyFigmaMCP"');
+    expect(rootLock).toContain('"name": "lazy-figma-mcp"');
+    expect(nestedLock).toContain('"name": "lazy-figma-mcp-server"');
+  });
+
+  test("launches only the checked-out local build", async () => {
+    const config = JSON.parse(await read(".mcp.json"));
+    const entry = config.mcpServers["lazy-figma-mcp"];
+    const setup = await read("scripts/setup.sh");
+    const ui = await read("src/plugin/ui.html");
+    const smithery = await read("smithery.yaml");
+
+    expect(entry.command).toBe("bun");
+    expect(entry.args).toEqual([
+      "run",
+      "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js",
+    ]);
+    expect(setup).toContain('"lazy-figma-mcp"');
+    expect(setup).toContain("dist/server.js");
+    expect(ui).toContain('"lazy-figma-mcp"');
+    expect(ui).toContain("Z:\\\\workspace\\\\lazy-figma-mcp\\\\dist\\\\server.js");
+    expect(smithery).toContain("dist/server.js");
+  });
+
+  test("documents the fixed personal workflow", async () => {
+    expect(await exists("USAGE.md")).toBe(true);
+    const usage = await read("USAGE.md");
+    const readme = await read("README.md");
+    const required = [
+      "Z:\\workspace\\lazy-figma-mcp\\src\\plugin\\manifest.json",
+      "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js",
+      "bun socket",
+      "join_channel",
+    ];
+
+    for (const marker of required) {
+      expect(usage).toContain(marker);
+    }
+    expect(readme).toContain("# Lazy Figma MCP");
+    expect(readme).toContain("USAGE.md");
+    expect(await exists("DRAGME.md")).toBe(false);
+  });
+
+  test("removes obsolete product names from active runtime files", async () => {
+    const activeFiles = [
+      "package.json",
+      ".mcp.json",
+      "scripts/setup.sh",
+      "smithery.yaml",
+      "src/plugin/manifest.json",
+      "src/plugin/ui.html",
+      "src/mcp_server/package.json",
+      "src/mcp_server/server.ts",
+      "README.md",
+      "USAGE.md",
+      "AGENTS.md",
+      "CLAUDE.md",
+    ];
+    const forbidden = [
+      "TalkToFigma",
+      "TalkToFigmaMCP",
+      "Talk to Figma MCP",
+      "Cursor Talk to Figma MCP",
+      "cursor-talk-to-figma-mcp",
+    ];
+
+    for (const path of activeFiles) {
+      const content = await read(path);
+      for (const oldName of forbidden) {
+        expect(content).not.toContain(oldName);
+      }
+    }
+  });
+});

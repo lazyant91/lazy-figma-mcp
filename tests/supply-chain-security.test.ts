@@ -24,12 +24,22 @@ describe("local supply-chain configuration", () => {
     expect(setup).toContain("dist/server.js");
   });
 
-  test("checked-in MCP templates do not execute an unpinned remote package", async () => {
-    const config = await read(".mcp.json");
-    const pluginUi = await read("src/cursor_mcp_plugin/ui.html");
-    expect(config).not.toContain("@latest");
-    expect(config).toContain("dist/server.js");
+  test("checked-in MCP templates launch the reviewed local build", async () => {
+    const configText = await read(".mcp.json");
+    const config = JSON.parse(configText);
+    const pluginUi = await read("src/plugin/ui.html");
+
+    expect(configText).not.toContain("@latest");
+    expect(config.mcpServers["lazy-figma-mcp"]).toEqual({
+      command: "bun",
+      args: [
+        "run",
+        "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js",
+      ],
+    });
     expect(pluginUi).not.toContain("@latest");
-    expect(pluginUi).toContain("dist/server.js");
+    expect(pluginUi).toContain(
+      "Z:\\\\workspace\\\\lazy-figma-mcp\\\\dist\\\\server.js"
+    );
   });
 });

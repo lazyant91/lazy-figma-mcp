@@ -3,7 +3,7 @@
   "configVersion": 0,
   "workspaces": {
     "": {
-      "name": "talk-to-figma-mcp",
+      "name": "lazy-figma-mcp-server",
       "dependencies": {
         "@modelcontextprotocol/sdk": "1.30.0",
         "ws": "8.21.2",

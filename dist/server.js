@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 
-// src/talk_to_figma_mcp/server.ts
+// src/mcp_server/server.ts
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z as z3 } from "zod";
 import WebSocket from "ws";
 import { randomUUID } from "crypto";
 
-// src/talk_to_figma_mcp/page-contract.ts
+// src/mcp_server/page-contract.ts
 import { z } from "zod";
 var pageIdField = z.string().min(1).describe("Figma page ID from get_document_info");
 var pageIdsField = z.array(pageIdField).min(1).optional().describe("Specific Figma page IDs to scan");
@@ -27,10 +27,10 @@ function assertExclusivePageScope(input) {
   }
 }
 
-// src/talk_to_figma_mcp/security-contract.ts
+// src/mcp_server/security-contract.ts
 import { z as z2 } from "zod";
 
-// src/talk_to_figma_mcp/channel-security.ts
+// src/mcp_server/channel-security.ts
 var MAX_TRANSPORT_PAYLOAD_BYTES = 14 * 1024 * 1024;
 var CHANNEL_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 function isValidChannelName(value) {
@@ -41,7 +41,7 @@ function maskChannel(channel) {
   return `${channel.slice(0, 4)}\u2026${channel.slice(-2)}`;
 }
 
-// src/talk_to_figma_mcp/security-contract.ts
+// src/mcp_server/security-contract.ts
 var MCP_WEBSOCKET_MAX_PAYLOAD_BYTES = MAX_TRANSPORT_PAYLOAD_BYTES;
 var channelField = z2.string().refine(isValidChannelName, {
   message: "Channel must be 8-64 characters using letters, numbers, _ or -."
@@ -70,7 +70,7 @@ function summarizeMcpMessage(value) {
   ].filter(Boolean).join(" ");
 }
 
-// src/talk_to_figma_mcp/image-security.ts
+// src/mcp_server/image-security.ts
 import { lookup } from "dns/promises";
 import { stat, readFile } from "fs/promises";
 import { isIP } from "net";
@@ -242,7 +242,7 @@ async function fetchRemoteImage(input, resolver = defaultResolver, fetchImpl = f
   throw new Error("Image URL exceeded the redirect limit.");
 }
 
-// src/talk_to_figma_mcp/server.ts
+// src/mcp_server/server.ts
 var debugLoggingEnabled = process.env.FIGMA_MCP_DEBUG === "1";
 var logger = {
   info: (message) => process.stderr.write(`[INFO] ${message}
@@ -262,7 +262,7 @@ var ws = null;
 var pendingRequests = /* @__PURE__ */ new Map();
 var currentChannel = null;
 var server = new McpServer({
-  name: "TalkToFigmaMCP",
+  name: "LazyFigmaMCP",
   version: "1.0.0"
 });
 var args = process.argv.slice(2);

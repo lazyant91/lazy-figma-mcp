@@ -12,7 +12,7 @@ bun run build
 MCP_CONFIG=$(cat <<JSON
 {
   "mcpServers": {
-    "TalkToFigma": {
+    "lazy-figma-mcp": {
       "command": "$BUN_BIN",
       "args": [
         "run",

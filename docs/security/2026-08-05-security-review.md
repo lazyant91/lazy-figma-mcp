@@ -143,7 +143,7 @@ bun run security:check
 Also verify the nested package directly when changing its manifest:
 
 ```bash
-cd src/talk_to_figma_mcp
+cd src/mcp_server
 bun audit
 bun run build
 ```

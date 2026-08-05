@@ -460,10 +460,10 @@ Figma plugin
 
 주요 변경 대상:
 
-- `src/cursor_mcp_plugin/code.js`
+- `src/plugin/code.js`
   - 페이지 컨텍스트 상태와 헬퍼
   - 페이지 조회·생성·검색·포커스 동작
-- `src/talk_to_figma_mcp/server.ts`
+- `src/mcp_server/server.ts`
   - 새 MCP 도구
   - 기존 도구의 선택적 페이지 범위 스키마
   - 도구 설명과 결과 형식

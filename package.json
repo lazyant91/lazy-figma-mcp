@@ -1,11 +1,11 @@
 {
-  "name": "cursor-talk-to-figma-mcp",
-  "description": "Cursor Talk to Figma MCP",
+  "name": "lazy-figma-mcp",
+  "description": "Lazy Figma MCP",
   "version": "0.3.5",
   "module": "dist/server.js",
   "main": "dist/server.js",
   "bin": {
-    "cursor-talk-to-figma-mcp": "dist/server.js"
+    "lazy-figma-mcp": "dist/server.js"
   },
   "files": [
     "dist",
@@ -20,7 +20,7 @@
     "build:watch": "tsup --watch",
     "dev": "bun run build:watch",
     "test": "bun test",
-    "security:audit": "bun audit && cd src/talk_to_figma_mcp && bun audit",
+    "security:audit": "bun audit && cd src/mcp_server && bun audit",
     "security:check": "bun run security:audit && bun test && bun run build",
     "pub:release": "bun run build && npm publish"
   },

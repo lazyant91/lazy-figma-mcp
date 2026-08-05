@@ -1,7 +1,7 @@
 {
-  "name": "talk-to-figma-mcp",
+  "name": "lazy-figma-mcp-server",
   "version": "1.0.0",
-  "description": "MCP server for Figma integration",
+  "description": "Local MCP server for Lazy Figma MCP",
   "main": "server.ts",
   "type": "module",
   "scripts": {
