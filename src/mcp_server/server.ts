@@ -3262,14 +3262,31 @@ async function main() {
     await figmaConnection.disconnect();
     await relayManager.dispose();
   });
-  transport.onclose = () => {
-    void cleanup();
+  let shutdownStarted = false;
+  const handleShutdown = () => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    const forcedExit = setTimeout(() => {
+      logger.warn("MCP cleanup timed out; exiting process");
+      process.exit(0);
+    }, 2_000);
+    void cleanup()
+      .catch((error) => {
+        logger.warn(
+          `MCP cleanup failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`
+        );
+      })
+      .finally(() => {
+        clearTimeout(forcedExit);
+        process.exit(0);
+      });
   };
-  const handleSignal = () => {
-    void cleanup().finally(() => process.exit(0));
-  };
-  process.once("SIGINT", handleSignal);
-  process.once("SIGTERM", handleSignal);
+  transport.onclose = handleShutdown;
+  process.stdin.once("end", handleShutdown);
+  process.once("SIGINT", handleShutdown);
+  process.once("SIGTERM", handleShutdown);
 
   await startMcpTransport({
     bootstrap: () => relayManager.bootstrap(),
