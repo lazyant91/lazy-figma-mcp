@@ -210,4 +210,65 @@ describe("MCP relay manager", () => {
       running: false,
     });
   });
+
+  test("bounds authenticated control response bodies by the health timeout", async () => {
+    const runtimeDir = await makeTempDirectory();
+    const port = await reservePort();
+    await createRelayRuntimeStore({ runtimeDir }).writeState({
+      protocolVersion: 2,
+      pid: process.pid,
+      port,
+      instanceNonce,
+      controlToken,
+      startedAt: "2026-08-06T00:00:00.000Z",
+    });
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/healthz") {
+        return Response.json({
+          service: RELAY_SERVICE_ID,
+          protocolVersion: 2,
+          instanceNonce,
+          ready: true,
+        });
+      }
+      if (path === "/control/status") {
+        return Response.json({
+          running: true,
+          protocolVersion: 2,
+          presenceCount: 0,
+          pluginConnected: true,
+          pluginConflict: false,
+          leaseActive: false,
+        });
+      }
+      if (path === "/control/presence") {
+        return Response.json({ status: "registered" });
+      }
+      if (path === "/control/acquire") {
+        const response = new Response();
+        response.text = async () =>
+          await new Promise<string>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true }
+            );
+          });
+        return response;
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    };
+    const manager = new RelayManager({
+      runtimeDir,
+      port,
+      healthTimeoutMs: 30,
+      fetchImpl,
+      logger: silentLogger,
+    });
+    cleanups.push(() => manager.dispose());
+
+    await expect(manager.ensureReady()).resolves.toMatchObject({ code: "ready" });
+    await expect(manager.acquire()).rejects.toThrow(/timed out/i);
+  }, 1_000);
 });

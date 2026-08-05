@@ -97,6 +97,12 @@ type RelayClassification = {
   state?: RelayRuntimeState;
 };
 
+type BoundedHttpResponse = {
+  ok: boolean;
+  status: number;
+  body: string;
+};
+
 const DEFAULT_RELAY_PORT = 3055;
 const DEFAULT_HEARTBEAT_MS = 30_000;
 const DEFAULT_HEALTH_TIMEOUT_MS = 750;
@@ -547,8 +553,7 @@ export class RelayManager {
       `http://127.0.0.1:${this.port}/`
     );
     if (root.response) {
-      const text = await root.response.text().catch(() => "");
-      if (text.trim() === "WebSocket relay running") {
+      if (root.response.body.trim() === "WebSocket relay running") {
         return {
           result: {
             code: "legacy_relay_detected",
@@ -570,16 +575,20 @@ export class RelayManager {
   private async fetchWithTimeout(
     input: string,
     init: RequestInit = {}
-  ): Promise<{ response: Response | null; timedOut: boolean }> {
+  ): Promise<{ response: BoundedHttpResponse | null; timedOut: boolean }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.healthTimeoutMs);
-    timer.unref?.();
     try {
+      const response = await this.fetchImpl(input, {
+        ...init,
+        signal: controller.signal,
+      });
       return {
-        response: await this.fetchImpl(input, {
-          ...init,
-          signal: controller.signal,
-        }),
+        response: {
+          ok: response.ok,
+          status: response.status,
+          body: await response.text(),
+        },
         timedOut: false,
       };
     } catch {
@@ -593,18 +602,26 @@ export class RelayManager {
     state: RelayRuntimeState,
     path: string,
     init: RequestInit
-  ): Promise<Response> {
+  ): Promise<BoundedHttpResponse> {
     const headers = new Headers(init.headers);
     headers.set("authorization", `Bearer ${state.controlToken}`);
     if (init.body) headers.set("content-type", "application/json");
-    return await this.fetchImpl(`http://127.0.0.1:${state.port}${path}`, {
-      ...init,
-      headers,
-    });
+    const result = await this.fetchWithTimeout(
+      `http://127.0.0.1:${state.port}${path}`,
+      { ...init, headers }
+    );
+    if (!result.response) {
+      throw new Error(
+        result.timedOut
+          ? "Relay control request timed out."
+          : "Relay control request failed."
+      );
+    }
+    return result.response;
   }
 
-  private async readJson(response: Response): Promise<unknown> {
-    return JSON.parse(await response.text());
+  private async readJson(response: BoundedHttpResponse): Promise<unknown> {
+    return JSON.parse(response.body);
   }
 
   private requireVerifiedState(): RelayRuntimeState {
