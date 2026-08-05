@@ -26,6 +26,21 @@ export type PresenceRequest = {
   clientId: string;
 };
 
+export type AcquireRequest = {
+  clientId: string;
+  requestedChannel?: string;
+};
+
+export type ReleaseRequest = {
+  clientId: string;
+  leaseId: string;
+};
+
+export type ShutdownRequest = {
+  clientId: string;
+  force: boolean;
+};
+
 export type ManagedEnvelope =
   | PluginRegistration
   | ManagedMcpJoin
@@ -58,6 +73,45 @@ function asRecord(value: unknown): Record<string, unknown> {
     throw new Error("Managed relay message must be an object.");
   }
   return value as Record<string, unknown>;
+}
+
+export function parsePresenceRequest(value: unknown): PresenceRequest {
+  const parsed = asRecord(value);
+  return {
+    type: "presence",
+    clientId: requireManagedId(parsed.clientId, "clientId"),
+  };
+}
+
+export function parseAcquireRequest(value: unknown): AcquireRequest {
+  const parsed = asRecord(value);
+  const requestedChannel =
+    parsed.requestedChannel === undefined
+      ? undefined
+      : requireChannel(parsed.requestedChannel);
+  return {
+    clientId: requireManagedId(parsed.clientId, "clientId"),
+    ...(requestedChannel ? { requestedChannel } : {}),
+  };
+}
+
+export function parseReleaseRequest(value: unknown): ReleaseRequest {
+  const parsed = asRecord(value);
+  return {
+    clientId: requireManagedId(parsed.clientId, "clientId"),
+    leaseId: requireManagedId(parsed.leaseId, "leaseId"),
+  };
+}
+
+export function parseShutdownRequest(value: unknown): ShutdownRequest {
+  const parsed = asRecord(value);
+  if (parsed.force !== undefined && typeof parsed.force !== "boolean") {
+    throw new Error("force must be a boolean.");
+  }
+  return {
+    clientId: requireManagedId(parsed.clientId, "clientId"),
+    force: parsed.force === true,
+  };
 }
 
 function readJson(raw: string | Buffer | ArrayBuffer | Uint8Array): unknown {
