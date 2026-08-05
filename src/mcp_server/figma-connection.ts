@@ -150,6 +150,10 @@ export class FigmaConnection {
       return Promise.reject(new Error("Figma connection is not connected."));
     }
     const id = randomUUID();
+    const commandParams =
+      params && typeof params === "object" && !Array.isArray(params)
+        ? { ...(params as Record<string, unknown>), commandId: id }
+        : { commandId: id };
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         if (!this.pending.delete(id)) return;
@@ -161,7 +165,7 @@ export class FigmaConnection {
           id,
           type: "message",
           channel: this.channel,
-          message: { id, command, params },
+          message: { id, command, params: commandParams },
         })
       );
     });

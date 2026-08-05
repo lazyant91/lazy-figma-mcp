@@ -125,6 +125,7 @@ describe("managed Figma data connection", () => {
     );
     const resultPromise = connection.sendCommand("get_document_info", {});
     const request = await command;
+    expect(request.message.params.commandId).toBe(request.message.id);
     plugin.send(
       JSON.stringify({
         type: "message",
