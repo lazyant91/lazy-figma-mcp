@@ -228,7 +228,8 @@ export class FigmaConnection {
   }
 
   private handleClose(socket: WebSocket): void {
-    if (this.socket === socket) this.socket = null;
+    if (this.socket !== socket) return;
+    this.socket = null;
     this.ready = false;
     this.channel = null;
     this.rejectAllPending(new Error("Figma connection closed."));

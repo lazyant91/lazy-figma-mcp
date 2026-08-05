@@ -189,4 +189,32 @@ describe("managed Figma data connection", () => {
       "not connected"
     );
   });
+
+  test("ignores a delayed close from an obsolete socket generation", async () => {
+    const released: string[] = [];
+    const connection = new FigmaConnection({
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    const staleSocket = { readyState: WebSocket.CLOSED } as WebSocket;
+    const currentSocket = {
+      readyState: WebSocket.OPEN,
+      close() {},
+    } as unknown as WebSocket;
+    const internal = connection as any;
+    internal.socket = currentSocket;
+    internal.channel = "current_channel_1234";
+    internal.leaseId = "current_lease_123456";
+    internal.releaseLease = async (leaseId: string) => {
+      released.push(leaseId);
+    };
+    internal.ready = true;
+
+    internal.handleClose(staleSocket);
+    await Bun.sleep(0);
+
+    expect(connection.isConnected()).toBe(true);
+    expect(released).toEqual([]);
+    await connection.disconnect();
+    expect(released).toEqual(["current_lease_123456"]);
+  });
 });
