@@ -715,7 +715,11 @@ export function startRelayServer(options: RelayServerOptions = {}) {
   };
 }
 
-if (import.meta.main) {
+const isSocketEntry = /(?:^|[\\/])socket\.(?:ts|js|cjs)$/i.test(
+  process.argv[1] ?? ""
+);
+
+if (isSocketEntry) {
   const { server, config } = startRelayServer();
   console.log(
     `WebSocket relay running on ws://${config.hostname}:${server.port}`

@@ -14,12 +14,17 @@ describe("Lazy Figma MCP project contract", () => {
   test("uses the canonical source directories", async () => {
     expect(await exists("src/plugin/manifest.json")).toBe(true);
     expect(await exists("src/mcp_server/server.ts")).toBe(true);
+    expect(await exists("src/relay-daemon.ts")).toBe(true);
     expect(await exists("src/cursor_mcp_plugin/manifest.json")).toBe(false);
     expect(await exists("src/talk_to_figma_mcp/server.ts")).toBe(false);
 
     const tsup = await read("tsup.config.ts");
     const rootPackage = JSON.parse(await read("package.json"));
     expect(tsup).toContain("src/mcp_server/server.ts");
+    expect(tsup).toContain("src/relay-daemon.ts");
+    expect(rootPackage.scripts["relay:daemon"]).toBe(
+      "bun run dist/relay-daemon.js"
+    );
     expect(rootPackage.scripts["security:audit"]).toContain("src/mcp_server");
   });
 
