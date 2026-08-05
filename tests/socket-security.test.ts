@@ -90,6 +90,18 @@ describe("relay security contract", () => {
     });
   });
 
+  test("rejects explicit roles that are not valid managed joins", () => {
+    expect(() =>
+      parseRelayEnvelope(
+        JSON.stringify({
+          type: "join",
+          role: "figma-plugin",
+          channel: "channel_12345678",
+        })
+      )
+    ).toThrow(/role/i);
+  });
+
   test("summaries redact channel secrets and message payloads", () => {
     const envelope = parseRelayEnvelope(
       JSON.stringify({

@@ -459,15 +459,17 @@
           state.lastErrorMessage = null;
           const wsUrl = `ws://localhost:${port}`;
 
-          state.socket = new WebSocket(wsUrl);
+          const socket = new WebSocket(wsUrl);
+          state.socket = socket;
 
-          state.socket.onopen = () => {
+          socket.onopen = () => {
+            if (state.socket !== socket) return;
             // Generate random channel name
             const channelName = generateChannelName();
             state.channel = channelName;
 
             // Register this Figma plugin without exposing the channel to the MCP client.
-            state.socket.send(
+            socket.send(
               JSON.stringify({
                 type: "register",
                 role: "figma-plugin",
@@ -478,7 +480,8 @@
             );
           };
 
-          state.socket.onmessage = (event) => {
+          socket.onmessage = (event) => {
+            if (state.socket !== socket) return;
             try {
               const data = JSON.parse(event.data);
 
@@ -511,7 +514,7 @@
                   state.lastErrorMessage = `Error: ${data.message}`;
                 }
                 updateConnectionStatus(false, state.lastErrorMessage);
-                state.socket.close();
+                socket.close();
               }
 
               handleSocketMessage(data);
@@ -520,7 +523,8 @@
             }
           };
 
-          state.socket.onclose = () => {
+          socket.onclose = () => {
+            if (state.socket !== socket) return;
             state.connected = false;
             state.socket = null;
             updateConnectionStatus(
@@ -529,7 +533,8 @@
             );
           };
 
-          state.socket.onerror = (error) => {
+          socket.onerror = (error) => {
+            if (state.socket !== socket) return;
             console.error("WebSocket error:", error);
             state.lastErrorMessage = "Connection error";
             updateConnectionStatus(false, state.lastErrorMessage);

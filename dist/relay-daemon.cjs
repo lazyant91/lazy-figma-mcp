@@ -203,7 +203,13 @@ function parseRelayEnvelope(raw) {
     throw new Error("Relay message must be an object.");
   }
   const type = parsed.type;
-  if (type === "register" || type === "join" && parsed.role === "mcp") {
+  if (type === "register") {
+    return parseManagedEnvelope(readText(raw));
+  }
+  if (type === "join" && parsed.role !== void 0) {
+    if (parsed.role !== "mcp") {
+      throw new Error("Unsupported managed relay role.");
+    }
     return parseManagedEnvelope(readText(raw));
   }
   if (type !== "join" && type !== "message" && type !== "progress_update") {
