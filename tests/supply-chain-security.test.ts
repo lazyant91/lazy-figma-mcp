@@ -25,21 +25,23 @@ describe("local supply-chain configuration", () => {
   });
 
   test("checked-in MCP templates launch the reviewed local build", async () => {
-    const configText = await read(".mcp.json");
+    const configText = await read(".mcp.json.example");
     const config = JSON.parse(configText);
     const pluginUi = await read("src/plugin/ui.html");
+    const setup = await read("scripts/setup.sh");
 
     expect(configText).not.toContain("@latest");
     expect(config.mcpServers["lazy-figma-mcp"]).toEqual({
       command: "bun",
       args: [
         "run",
-        "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js",
+        "C:\\path\\to\\lazy-figma-mcp\\dist\\server.js",
       ],
     });
+    expect(setup).toContain('SERVER_PATH="$PROJECT_ROOT/dist/server.js"');
     expect(pluginUi).not.toContain("@latest");
     expect(pluginUi).toContain(
-      "Z:\\\\workspace\\\\lazy-figma-mcp\\\\dist\\\\server.js"
+      "C:\\\\path\\\\to\\\\lazy-figma-mcp\\\\dist\\\\server.js"
     );
   });
 });

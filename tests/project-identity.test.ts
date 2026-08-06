@@ -50,7 +50,10 @@ describe("Lazy Figma MCP project contract", () => {
   });
 
   test("launches only the checked-out local build", async () => {
-    const config = JSON.parse(await read(".mcp.json"));
+    expect(await exists(".mcp.json")).toBe(false);
+    expect(await exists(".mcp.json.example")).toBe(true);
+
+    const config = JSON.parse(await read(".mcp.json.example"));
     const entry = config.mcpServers["lazy-figma-mcp"];
     const setup = await read("scripts/setup.sh");
     const ui = await read("src/plugin/ui.html");
@@ -59,12 +62,18 @@ describe("Lazy Figma MCP project contract", () => {
     expect(entry.command).toBe("bun");
     expect(entry.args).toEqual([
       "run",
-      "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js",
+      "C:\\path\\to\\lazy-figma-mcp\\dist\\server.js",
     ]);
+    expect(setup).toContain('PROJECT_ROOT="$(cd');
+    expect(setup).toContain('SERVER_PATH="$PROJECT_ROOT/dist/server.js"');
     expect(setup).toContain('"lazy-figma-mcp"');
     expect(setup).toContain("dist/server.js");
     expect(ui).toContain('"lazy-figma-mcp"');
-    expect(ui).toContain("Z:\\\\workspace\\\\lazy-figma-mcp\\\\dist\\\\server.js");
+    expect(ui).toContain(
+      "C:\\\\path\\\\to\\\\lazy-figma-mcp\\\\dist\\\\server.js",
+    );
+    expect(ui).toContain("Replace the example path");
+    expect(ui).toContain("this checkout's absolute path");
     expect(smithery).toContain("dist/server.js");
   });
 
@@ -94,7 +103,7 @@ describe("Lazy Figma MCP project contract", () => {
   test("removes obsolete product names from active runtime files", async () => {
     const activeFiles = [
       "package.json",
-      ".mcp.json",
+      ".mcp.json.example",
       "scripts/setup.sh",
       "smithery.yaml",
       "src/plugin/manifest.json",

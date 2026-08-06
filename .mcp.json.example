@@ -4,7 +4,7 @@
       "command": "bun",
       "args": [
         "run",
-        "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js"
+        "C:\\path\\to\\lazy-figma-mcp\\dist\\server.js"
       ]
     }
   }

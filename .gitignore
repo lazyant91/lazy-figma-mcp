@@ -1,6 +1,7 @@
 node_modules/
 .cursor/
 .worktree/
+.mcp.json
 .env
 dist/
 docs/
