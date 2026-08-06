@@ -55,7 +55,8 @@ expect(entry).toEqual({
 expect(setup).toContain('PROJECT_ROOT="$(cd');
 expect(setup).toContain('SERVER_PATH="$PROJECT_ROOT/dist/server.js"');
 expect(ui).toContain("C:\\\\path\\\\to\\\\lazy-figma-mcp\\\\dist\\\\server.js");
-expect(ui).toContain("Replace the example path with this checkout's absolute path");
+expect(ui).toContain("Replace the example path");
+expect(ui).toContain("this checkout's absolute path");
 ```
 
 Update `tests/supply-chain-security.test.ts` so `checked-in MCP templates launch the reviewed local build` reads `.mcp.json.example`, expects the same example entry, retains the `@latest` exclusions, and verifies that `scripts/setup.sh` writes the computed `SERVER_PATH` rather than a committed machine path.
