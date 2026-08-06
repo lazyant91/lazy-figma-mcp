@@ -149,6 +149,27 @@ describe("Remote Figma agent Skill", () => {
     expect(instructions).toContain("Figma 작업 종료");
   });
 
+  test("keeps project instructions constitutional and delegates execution details to the Skill", async () => {
+    const instructions = await read(
+      "skills/remote-figma/PROJECT_INSTRUCTIONS.md"
+    );
+
+    expect(instructions).toContain("<LOCAL_CHECKOUT>\\AGENTS.md");
+    expect(instructions).toContain("skills\\remote-figma\\SKILL.md");
+    expect(instructions).toContain("skills\\remote-figma\\TOOL_GUIDE.md");
+    expect(instructions).toContain("상세 절차를 중복 정의하지 않는다");
+
+    for (const implementationDetail of [
+      "raw MCP JSON-RPC",
+      "parentId",
+      "childClosed",
+      "live tools/describe",
+      "export 파일",
+    ]) {
+      expect(instructions).not.toContain(implementationDetail);
+    }
+  });
+
   test("treats an explicit figma-skill request as a mandatory zero-preamble trigger", async () => {
     const instructions = await read(
       "skills/remote-figma/PROJECT_INSTRUCTIONS.md"
