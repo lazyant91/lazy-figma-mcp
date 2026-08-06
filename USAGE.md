@@ -1,31 +1,29 @@
 # Lazy Figma MCP 사용법
 
-이 문서는 로컬 운영 경로와 관리형 relay 동작을 복구하기 위한 운영 메모다.
+이 문서는 임의 위치에 clone 또는 fork한 저장소에서 Lazy Figma MCP의 관리형 relay 워크플로를 설치·운영·복구하는 방법을 설명한다.
 
-## 고정 경로
+## 경로 표기
+
+`<repo-root>`는 각 사용자의 Lazy Figma MCP checkout 루트다. 사용자마다 위치가 다르므로 명령과 설정에서 실제 절대 경로로 바꿔야 한다. `<repo-root>`를 그대로 입력하지 않는다.
+
+저장소 상대 경로:
 
 ```text
-저장소
-Z:\workspace\lazy-figma-mcp
-
-Figma Desktop 개발 플러그인 manifest
-Z:\workspace\lazy-figma-mcp\src\plugin\manifest.json
-
-MCP server 실행 파일
-Z:\workspace\lazy-figma-mcp\dist\server.js
-
-관리형 relay daemon
-Z:\workspace\lazy-figma-mcp\dist\relay-daemon.js
+Figma Desktop 개발 플러그인 manifest: src/plugin/manifest.json
+MCP server 실행 파일: dist/server.js
+관리형 relay daemon: dist/relay-daemon.js
+공개 MCP 설정 예시: .mcp.json.example
+로컬 생성 MCP 설정: .mcp.json
 ```
 
-ChatGPT Desktop과 다른 MCP 클라이언트는 계속 `dist\server.js`만 실행한다. MCP server가 같은 빌드의 `dist\relay-daemon.js`를 필요할 때 자동 실행하므로, 평소에는 별도 relay 터미널을 열지 않는다.
+ChatGPT Desktop과 다른 MCP 클라이언트는 `dist/server.js`만 실행한다. MCP server가 같은 빌드의 `dist/relay-daemon.js`를 필요할 때 자동 실행하므로 평소에는 별도 relay 터미널을 열지 않는다.
 
 ## 최초 설치 또는 최신 빌드
 
-PowerShell에서 다음을 실행한다.
+PowerShell에서 실제 checkout 루트로 이동한다.
 
 ```powershell
-cd Z:\workspace\lazy-figma-mcp
+cd <repo-root>
 bun install --frozen-lockfile
 bun run security:check
 cd src\mcp_server
@@ -34,11 +32,26 @@ bun run build
 cd ..\..
 ```
 
-`bun run security:check`는 의존성 감사, 전체 Bun 테스트와 루트 번들 빌드를 수행한다. 루트 빌드는 `dist\server.js`와 `dist\relay-daemon.js`를 함께 만든다. 단순 재빌드는 저장소 루트에서 `bun run build`를 실행한다.
+`bun run security:check`는 의존성 감사, 전체 Bun 테스트와 루트 번들 빌드를 수행한다. 루트 빌드는 `dist/server.js`와 `dist/relay-daemon.js`를 함께 만든다. 단순 재빌드는 저장소 루트에서 `bun run build`를 실행한다.
 
 빌드 후 실행 중인 MCP 프로세스는 이전 번들을 계속 사용할 수 있다. MCP client에서 Lazy Figma MCP를 재시작해야 새 server와 relay daemon이 사용된다.
 
-## MCP client 설정
+## 로컬 MCP 설정 생성
+
+Git Bash 또는 호환 Bash 환경에서는 setup script가 현재 checkout의 실제 절대 경로를 계산한다.
+
+```bash
+cd <repo-root>
+bash scripts/setup.sh
+```
+
+스크립트는 빌드 후 `.mcp.json`과 `.cursor/mcp.json`을 생성한다. 실제 `.mcp.json`은 사용자별 로컬 파일이며 Git이 무시한다. 공개 저장소에는 `.mcp.json.example`만 포함된다.
+
+스크립트를 사용하지 않는 경우 `.mcp.json.example`을 복사한 뒤 모든 예시 경로를 자신의 실제 clone 경로로 바꾼다.
+
+## MCP client 수동 설정
+
+아래 Windows 경로는 형식 설명을 위한 예시다. 실제 저장소가 다른 위치에 있으면 `C:\path\to\lazy-figma-mcp` 전체를 자신의 절대 checkout 경로로 바꾼다.
 
 ChatGPT Desktop MCP 설정:
 
@@ -46,8 +59,8 @@ ChatGPT Desktop MCP 설정:
 이름: lazy-figma-mcp
 실행 명령: bun
 인자 1: run
-인자 2: Z:\workspace\lazy-figma-mcp\dist\server.js
-작업 디렉터리: Z:\workspace\lazy-figma-mcp
+인자 2: C:\path\to\lazy-figma-mcp\dist\server.js
+작업 디렉터리: C:\path\to\lazy-figma-mcp
 ```
 
 JSON 형식을 받는 client:
@@ -59,7 +72,7 @@ JSON 형식을 받는 client:
       "command": "bun",
       "args": [
         "run",
-        "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js"
+        "C:\\path\\to\\lazy-figma-mcp\\dist\\server.js"
       ]
     }
   }
@@ -71,7 +84,7 @@ Codex의 `%USERPROFILE%\.codex\config.toml`:
 ```toml
 [mcp_servers.lazy-figma-mcp]
 command = "bun"
-args = ["run", "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js"]
+args = ["run", "C:\\path\\to\\lazy-figma-mcp\\dist\\server.js"]
 startup_timeout_ms = 20_000
 ```
 
@@ -81,11 +94,11 @@ startup_timeout_ms = 20_000
 
 1. Figma Desktop을 연다.
 2. `Plugins` → `Development` → `Import plugin from manifest` 또는 `Link existing plugin`으로 이동한다.
-3. `Z:\workspace\lazy-figma-mcp\src\plugin\manifest.json`을 선택한다.
+3. `<repo-root>\src\plugin\manifest.json`을 선택한다.
 4. 개발 플러그인 목록에서 **Lazy Figma MCP**를 실행한다.
 5. 포트가 `3055`인지 확인한다.
 
-폴더 경로가 변경됐거나 기존 항목이 이전 manifest를 가리키면 기존 항목을 제거하고 현재 manifest를 다시 등록한다.
+manifest의 저장소 상대 경로는 `src/plugin/manifest.json`이다. checkout 위치가 변경됐거나 기존 항목이 이전 manifest를 가리키면 기존 개발 플러그인 항목을 제거하고 현재 manifest를 다시 등록한다.
 
 ## 평소 작업 순서
 
@@ -95,7 +108,7 @@ startup_timeout_ms = 20_000
 4. 에이전트는 디자인 도구보다 먼저 `prepare_figma`를 호출한다.
 5. `prepare_figma`가 `ready`를 반환하면 에이전트가 기존 디자인을 읽고 작업한 뒤 다시 읽어 검증한다.
 
-사용자는 채널명을 읽거나 복사할 필요가 없다. `prepare_figma`가 relay 준비, 단일 플러그인 등록 확인, 내부 lease 획득, 비공개 채널 접속과 `get_document_info` 왕복을 한 번에 검증한다.
+사용자는 채널명을 읽거나 복사할 필요가 없다. 에이전트도 relay 터미널이나 Figma UI에서 채널을 추출하지 않는다. `prepare_figma`가 relay 준비, 단일 플러그인 등록 확인, 내부 lease 획득, 비공개 채널 접속과 `get_document_info` 왕복을 한 번에 검증한다.
 
 현재 운영 모드는 연결된 Figma 플러그인 하나와 활성 작업 lease 하나만 지원한다. 여러 파일에서 플러그인을 동시에 켜지 않는다.
 
@@ -171,7 +184,7 @@ Stop-Process -Id $relayOwnerPid
 `bun socket`은 relay 자체를 개발하거나 legacy protocol을 시험할 때만 사용한다.
 
 ```powershell
-cd Z:\workspace\lazy-figma-mcp
+cd <repo-root>
 bun socket
 ```
 
@@ -182,6 +195,6 @@ bun socket
 1. 저장소 루트에서 `bun run security:check`를 실행한다.
 2. MCP client의 Lazy Figma MCP server를 재시작한다.
 3. plugin의 `code.js`, `ui.html` 또는 `manifest.json`이 바뀌었다면 Figma에서 개발 플러그인을 다시 실행한다.
-4. relay 코드가 바뀌었다면 기존 관리형 relay가 종료된 뒤 새 MCP가 현재 `dist\relay-daemon.js`를 시작하게 한다.
+4. relay 코드가 바뀌었다면 기존 관리형 relay가 종료된 뒤 새 MCP가 현재 `dist/relay-daemon.js`를 시작하게 한다.
 
 Git HEAD가 최신이어도 실행 중인 프로세스는 재시작 전까지 이전 코드를 사용한다.

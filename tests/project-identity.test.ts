@@ -77,24 +77,33 @@ describe("Lazy Figma MCP project contract", () => {
     expect(smithery).toContain("dist/server.js");
   });
 
-  test("documents the fixed personal workflow", async () => {
+  test("documents the portable managed workflow", async () => {
     expect(await exists("USAGE.md")).toBe(true);
     const usage = await read("USAGE.md");
     const readme = await read("README.md");
-    const required = [
-      "Z:\\workspace\\lazy-figma-mcp\\src\\plugin\\manifest.json",
-      "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js",
-      "Z:\\workspace\\lazy-figma-mcp\\dist\\relay-daemon.js",
-      "prepare_figma",
-      "get_relay_status",
-      "shutdown_relay",
-      "bun socket",
-    ];
+    const agents = await read("AGENTS.md");
+    const claude = await read("CLAUDE.md");
 
-    for (const marker of required) {
-      expect(usage).toContain(marker);
+    for (const content of [usage, readme, agents, claude]) {
+      expect(content).not.toMatch(/[A-Za-z]:\\workspace\\lazy-figma-mcp/i);
+      expect(content).not.toContain("join_channel");
     }
-    expect(usage).not.toContain("join_channel");
+
+    for (const marker of [
+      "<repo-root>",
+      "src/plugin/manifest.json",
+      "dist/server.js",
+      "prepare_figma",
+    ]) {
+      expect(usage).toContain(marker);
+      expect(readme).toContain(marker);
+    }
+
+    expect(usage).toContain("get_relay_status");
+    expect(usage).toContain("shutdown_relay");
+    expect(readme).toContain(".mcp.json.example");
+    expect(agents).toContain("prepare_figma");
+    expect(claude).toContain("prepare_figma");
     expect(readme).toContain("# Lazy Figma MCP");
     expect(readme).toContain("USAGE.md");
     expect(await exists("DRAGME.md")).toBe(false);

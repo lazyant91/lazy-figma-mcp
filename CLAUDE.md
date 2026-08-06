@@ -4,13 +4,14 @@ Use `AGENTS.md` as the primary repository guide.
 
 ## Lazy Figma MCP Quick Reference
 
+All paths are relative to the checked-out repository root.
+
 ```text
-Repository: Z:\workspace\lazy-figma-mcp
-MCP source: src\mcp_server
-Figma plugin: src\plugin
-Figma manifest: src\plugin\manifest.json
-Built MCP server: dist\server.js
-Relay: bun socket
+MCP source: src/mcp_server
+Figma plugin: src/plugin
+Figma manifest: src/plugin/manifest.json
+Built MCP server: dist/server.js
+Built relay daemon: dist/relay-daemon.js
 ```
 
 Build and verify from the repository root:
@@ -31,9 +32,9 @@ bun audit
 
 Runtime sequence:
 
-1. Start `bun socket`.
-2. Run the Lazy Figma MCP development plugin in Figma Desktop.
-3. Join the displayed channel with `join_channel`.
-4. Call `get_document_info` before page-aware operations.
+1. The user opens the target file and runs the Lazy Figma MCP development plugin in Figma Desktop.
+2. Call `prepare_figma`; it prepares the managed relay, waits for the single plugin, obtains the internal lease, and verifies the document roundtrip.
+3. If the initial automatic plugin connection already failed, ask the user to press `Connect` once and retry.
+4. Read the existing design before modifying it and read changed nodes again for verification.
 
-Keep stdout reserved for MCP protocol traffic, preserve the local-only relay default, and rebuild `dist/server.js` after MCP source changes. Refer to `USAGE.md` for the fixed personal setup and troubleshooting procedure.
+Do not extract or request a relay channel. Keep stdout reserved for MCP protocol traffic, preserve the local-only relay default, and rebuild `dist/server.js` after MCP source changes. Refer to `USAGE.md` for portable setup and troubleshooting.
