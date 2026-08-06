@@ -446,11 +446,11 @@ Expected: TypeScript build exits `0`.
 
 - [ ] **Step 3: Verify current-user identifiers and diff hygiene**
 
-Run a current-machine identifier check without committing the identifier itself:
+Run a current-machine profile-directory check without committing the identifier itself. Use the profile directory rather than the Windows login name because the login name may legitimately overlap the public GitHub owner:
 
 ```powershell
-$currentUserName = [Environment]::UserName
-git grep -n -I -F $currentUserName -- .
+$profileDirectoryName = Split-Path -Leaf $env:USERPROFILE
+git grep -n -I -F $profileDirectoryName -- .
 ```
 
 Expected: no matches and exit code `1` from `git grep`.
