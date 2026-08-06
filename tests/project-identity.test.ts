@@ -14,12 +14,17 @@ describe("Lazy Figma MCP project contract", () => {
   test("uses the canonical source directories", async () => {
     expect(await exists("src/plugin/manifest.json")).toBe(true);
     expect(await exists("src/mcp_server/server.ts")).toBe(true);
+    expect(await exists("src/relay-daemon.ts")).toBe(true);
     expect(await exists("src/cursor_mcp_plugin/manifest.json")).toBe(false);
     expect(await exists("src/talk_to_figma_mcp/server.ts")).toBe(false);
 
     const tsup = await read("tsup.config.ts");
     const rootPackage = JSON.parse(await read("package.json"));
     expect(tsup).toContain("src/mcp_server/server.ts");
+    expect(tsup).toContain("src/relay-daemon.ts");
+    expect(rootPackage.scripts["relay:daemon"]).toBe(
+      "bun run dist/relay-daemon.js"
+    );
     expect(rootPackage.scripts["security:audit"]).toContain("src/mcp_server");
   });
 
@@ -70,13 +75,17 @@ describe("Lazy Figma MCP project contract", () => {
     const required = [
       "Z:\\workspace\\lazy-figma-mcp\\src\\plugin\\manifest.json",
       "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js",
+      "Z:\\workspace\\lazy-figma-mcp\\dist\\relay-daemon.js",
+      "prepare_figma",
+      "get_relay_status",
+      "shutdown_relay",
       "bun socket",
-      "join_channel",
     ];
 
     for (const marker of required) {
       expect(usage).toContain(marker);
     }
+    expect(usage).not.toContain("join_channel");
     expect(readme).toContain("# Lazy Figma MCP");
     expect(readme).toContain("USAGE.md");
     expect(await exists("DRAGME.md")).toBe(false);

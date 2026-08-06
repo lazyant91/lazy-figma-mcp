@@ -72,6 +72,36 @@ describe("relay security contract", () => {
     expect(parsed.type).toBe("progress_update");
   });
 
+  test("parses managed plugin registrations through the relay boundary", () => {
+    const parsed = parseRelayEnvelope(
+      JSON.stringify({
+        type: "register",
+        role: "figma-plugin",
+        protocolVersion: 2,
+        instanceId: "plugin-550e8400-e29b-41d4-a716-446655440000",
+        channel: "channel_12345678",
+      })
+    );
+
+    expect(parsed).toMatchObject({
+      type: "register",
+      role: "figma-plugin",
+      protocolVersion: 2,
+    });
+  });
+
+  test("rejects explicit roles that are not valid managed joins", () => {
+    expect(() =>
+      parseRelayEnvelope(
+        JSON.stringify({
+          type: "join",
+          role: "figma-plugin",
+          channel: "channel_12345678",
+        })
+      )
+    ).toThrow(/role/i);
+  });
+
   test("summaries redact channel secrets and message payloads", () => {
     const envelope = parseRelayEnvelope(
       JSON.stringify({

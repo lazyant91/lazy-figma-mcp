@@ -3,9 +3,7 @@
 // src/mcp_server/server.ts
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z as z3 } from "zod";
-import WebSocket from "ws";
-import { randomUUID } from "crypto";
+import { z as z4 } from "zod";
 
 // src/mcp_server/page-contract.ts
 import { z } from "zod";
@@ -36,10 +34,6 @@ var CHANNEL_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 function isValidChannelName(value) {
   return typeof value === "string" && CHANNEL_PATTERN.test(value);
 }
-function maskChannel(channel) {
-  if (channel.length <= 6) return "***";
-  return `${channel.slice(0, 4)}\u2026${channel.slice(-2)}`;
-}
 
 // src/mcp_server/security-contract.ts
 var MCP_WEBSOCKET_MAX_PAYLOAD_BYTES = MAX_TRANSPORT_PAYLOAD_BYTES;
@@ -49,26 +43,6 @@ var channelField = z2.string().refine(isValidChannelName, {
 var channelShape = {
   channel: channelField
 };
-function asRecord(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
-}
-function summarizeMcpMessage(value) {
-  const envelope = asRecord(value);
-  if (!envelope) return "type=unknown";
-  const message = asRecord(envelope.message);
-  const type = typeof envelope.type === "string" ? envelope.type : "unknown";
-  const channel = typeof envelope.channel === "string" ? maskChannel(envelope.channel) : void 0;
-  const id = message && typeof message.id === "string" ? message.id : typeof envelope.id === "string" ? envelope.id : void 0;
-  const command = message && typeof message.command === "string" ? message.command : void 0;
-  const kind = message ? "error" in message ? "error" : "result" in message ? "result" : command ? "command" : "message" : "system";
-  return [
-    `type=${type}`,
-    channel ? `channel=${channel}` : null,
-    id ? `id=${id}` : null,
-    command ? `command=${command}` : null,
-    `kind=${kind}`
-  ].filter(Boolean).join(" ");
-}
 
 // src/mcp_server/image-security.ts
 import { lookup } from "dns/promises";
@@ -242,6 +216,1262 @@ async function fetchRemoteImage(input, resolver = defaultResolver, fetchImpl = f
   throw new Error("Image URL exceeded the redirect limit.");
 }
 
+// src/mcp_server/figma-connection.ts
+import { randomUUID } from "crypto";
+import WebSocket from "ws";
+var defaultLogger = {
+  info(message) {
+    process.stderr.write(`[INFO] ${message}
+`);
+  },
+  warn(message) {
+    process.stderr.write(`[WARN] ${message}
+`);
+  },
+  error(message) {
+    process.stderr.write(`[ERROR] ${message}
+`);
+  }
+};
+var FigmaConnection = class {
+  logger;
+  connectTimeoutMs;
+  commandTimeoutMs;
+  progressTimeoutMs;
+  pending = /* @__PURE__ */ new Map();
+  socket = null;
+  channel = null;
+  leaseId = null;
+  releaseLease = null;
+  ready = false;
+  constructor(options = {}) {
+    this.logger = options.logger ?? defaultLogger;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 1e4;
+    this.commandTimeoutMs = options.commandTimeoutMs ?? 3e4;
+    this.progressTimeoutMs = options.progressTimeoutMs ?? 6e4;
+  }
+  isConnected() {
+    return this.ready === true && this.socket !== null && this.socket.readyState === WebSocket.OPEN;
+  }
+  async connectManaged(lease, releaseLease) {
+    await this.disconnect();
+    this.channel = lease.channel;
+    this.leaseId = lease.leaseId;
+    this.releaseLease = releaseLease;
+    const socket = new WebSocket(`ws://127.0.0.1:${lease.port}`, {
+      maxPayload: MCP_WEBSOCKET_MAX_PAYLOAD_BYTES,
+      perMessageDeflate: false,
+      handshakeTimeout: this.connectTimeoutMs
+    });
+    this.socket = socket;
+    socket.on("message", (raw) => this.handleMessage(raw, socket));
+    socket.on("close", () => this.handleClose(socket));
+    socket.on("error", (error) => {
+      this.logger.warn(`Figma relay socket error: ${error.message}`);
+    });
+    try {
+      await new Promise((resolve2, reject) => {
+        let settled = false;
+        const timeout = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          reject(new Error("Managed Figma join timed out."));
+        }, this.connectTimeoutMs);
+        const finish = (callback) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
+          socket.off("message", onJoinMessage);
+          socket.off("error", onJoinError);
+          socket.off("close", onJoinClose);
+          callback();
+        };
+        const onJoinMessage = (raw) => {
+          try {
+            const message = JSON.parse(raw.toString());
+            if (message.code === "managed_joined") {
+              finish(resolve2);
+            } else if (message.type === "error") {
+              finish(
+                () => reject(new Error("Managed Figma join was rejected."))
+              );
+            }
+          } catch {
+            finish(() => reject(new Error("Relay returned invalid JSON.")));
+          }
+        };
+        const onJoinError = () => finish(() => reject(new Error("Managed Figma socket failed.")));
+        const onJoinClose = () => finish(() => reject(new Error("Managed Figma socket closed.")));
+        socket.on("message", onJoinMessage);
+        socket.once("error", onJoinError);
+        socket.once("close", onJoinClose);
+        socket.once("open", () => {
+          socket.send(
+            JSON.stringify({
+              type: "join",
+              role: "mcp",
+              channel: lease.channel,
+              leaseId: lease.leaseId
+            })
+          );
+        });
+      });
+      this.ready = true;
+      this.logger.info("Managed Figma relay connection established.");
+    } catch (error) {
+      await this.disconnect();
+      throw error;
+    }
+  }
+  sendCommand(command, params = {}, timeoutMs = this.commandTimeoutMs) {
+    if (!this.isConnected() || !this.socket || !this.channel) {
+      return Promise.reject(new Error("Figma connection is not connected."));
+    }
+    const id = randomUUID();
+    const commandParams = params && typeof params === "object" && !Array.isArray(params) ? { ...params, commandId: id } : { commandId: id };
+    return new Promise((resolve2, reject) => {
+      const timeout = setTimeout(() => {
+        if (!this.pending.delete(id)) return;
+        reject(new Error("Request to Figma timed out."));
+      }, timeoutMs);
+      this.pending.set(id, { resolve: resolve2, reject, timeout });
+      this.socket.send(
+        JSON.stringify({
+          id,
+          type: "message",
+          channel: this.channel,
+          message: { id, command, params: commandParams }
+        })
+      );
+    });
+  }
+  async disconnect() {
+    const socket = this.socket;
+    this.socket = null;
+    this.ready = false;
+    this.channel = null;
+    this.rejectAllPending(new Error("Figma connection closed."));
+    if (socket && socket.readyState !== WebSocket.CLOSED) {
+      socket.close(1e3, "MCP connection closed");
+    }
+    await this.releaseCurrentLease();
+  }
+  handleMessage(raw, socket) {
+    if (this.socket !== socket) return;
+    let envelope;
+    try {
+      envelope = JSON.parse(raw.toString());
+    } catch {
+      this.logger.warn("Ignored invalid JSON from the Figma relay.");
+      return;
+    }
+    if (envelope.type === "error") {
+      if (envelope.code === "plugin_disconnected") {
+        this.rejectAllPending(new Error("Figma plugin disconnected."));
+      }
+      return;
+    }
+    if (envelope.type === "progress_update") {
+      const requestId = typeof envelope.id === "string" ? envelope.id : envelope.message?.id;
+      const request2 = requestId ? this.pending.get(requestId) : void 0;
+      if (!request2) return;
+      clearTimeout(request2.timeout);
+      request2.timeout = setTimeout(() => {
+        if (!this.pending.delete(requestId)) return;
+        request2.reject(new Error("Request to Figma timed out."));
+      }, this.progressTimeoutMs);
+      return;
+    }
+    const response = envelope.message;
+    if (!response || typeof response.id !== "string") return;
+    const request = this.pending.get(response.id);
+    if (!request) return;
+    clearTimeout(request.timeout);
+    this.pending.delete(response.id);
+    if (response.error) {
+      request.reject(new Error(String(response.error)));
+    } else if ("result" in response) {
+      request.resolve(response.result);
+    } else {
+      request.reject(new Error("Malformed response from Figma relay."));
+    }
+  }
+  handleClose(socket) {
+    if (this.socket !== socket) return;
+    this.socket = null;
+    this.ready = false;
+    this.channel = null;
+    this.rejectAllPending(new Error("Figma connection closed."));
+    void this.releaseCurrentLease();
+  }
+  rejectAllPending(error) {
+    for (const [id, request] of this.pending) {
+      clearTimeout(request.timeout);
+      request.reject(error);
+      this.pending.delete(id);
+    }
+  }
+  async releaseCurrentLease() {
+    const leaseId = this.leaseId;
+    const release = this.releaseLease;
+    this.leaseId = null;
+    this.releaseLease = null;
+    if (leaseId && release) await release(leaseId).catch(() => void 0);
+  }
+};
+
+// src/mcp_server/managed-figma-workflow.ts
+var DEFAULT_PLUGIN_WAIT_MS = 1e4;
+var DEFAULT_PLUGIN_POLL_MS = 250;
+var ManagedFigmaWorkflow = class {
+  constructor(manager, connection, options = {}) {
+    this.manager = manager;
+    this.connection = connection;
+    this.pluginWaitMs = options.pluginWaitMs ?? DEFAULT_PLUGIN_WAIT_MS;
+    this.pluginPollMs = options.pluginPollMs ?? DEFAULT_PLUGIN_POLL_MS;
+    this.now = options.now ?? Date.now;
+    this.sleep = options.sleep ?? ((durationMs) => Bun.sleep(durationMs));
+  }
+  manager;
+  connection;
+  pluginWaitMs;
+  pluginPollMs;
+  now;
+  sleep;
+  async prepareFigma() {
+    const ensured = await this.manager.ensureReady(1e4);
+    if (ensured.code !== "ready") return this.mapRelayFailure(ensured);
+    if (this.connection.isConnected?.()) {
+      return await this.verifyDocumentRoundtrip();
+    }
+    const acquired = await this.waitForPluginAcquire();
+    if (acquired.status !== "acquired") {
+      return this.mapAcquireFailure(acquired.status);
+    }
+    try {
+      await this.connectWithLease(acquired, ensured.port);
+      return await this.verifyDocumentRoundtrip(acquired.leaseId);
+    } catch {
+      await this.connection.disconnect().catch(() => void 0);
+      await this.manager.release(acquired.leaseId);
+      return {
+        status: "roundtrip_failed",
+        message: "Figma \uD50C\uB7EC\uADF8\uC778 \uB4F1\uB85D \uD6C4 \uBB38\uC11C \uC655\uBCF5\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. \uD50C\uB7EC\uADF8\uC778 \uC5F0\uACB0 \uC0C1\uD0DC\uB97C \uD655\uC778\uD574 \uC8FC\uC138\uC694."
+      };
+    }
+  }
+  async getRelayStatus() {
+    return await this.manager.inspect();
+  }
+  async shutdownRelay(force = false) {
+    return await this.manager.shutdown(force);
+  }
+  async joinRequestedChannel(channel) {
+    const ensured = await this.manager.ensureReady(1e4);
+    if (ensured.code !== "ready") {
+      throw new Error(ensured.message);
+    }
+    await this.connection.disconnect();
+    const acquired = await this.manager.acquire(channel);
+    if (acquired.status !== "acquired") {
+      throw new Error(`Could not acquire requested Figma channel: ${acquired.status}`);
+    }
+    await this.connectWithLease(acquired, ensured.port);
+    return { status: "joined", channel };
+  }
+  async waitForPluginAcquire() {
+    const deadline = this.now() + this.pluginWaitMs;
+    while (true) {
+      const acquired = await this.manager.acquire();
+      if (acquired.status !== "plugin_not_connected") return acquired;
+      if (this.now() >= deadline) return acquired;
+      await this.sleep(Math.min(this.pluginPollMs, deadline - this.now()));
+    }
+  }
+  async connectWithLease(acquired, port) {
+    const lease = {
+      port,
+      channel: acquired.channel,
+      leaseId: acquired.leaseId
+    };
+    await this.connection.connectManaged(
+      lease,
+      (leaseId) => this.manager.release(leaseId)
+    );
+  }
+  async verifyDocumentRoundtrip(leaseId) {
+    try {
+      const result = await this.connection.sendCommand("get_document_info", {});
+      if (!result || typeof result !== "object" || Array.isArray(result)) {
+        throw new Error("Invalid document info.");
+      }
+      const document = result;
+      if (!("currentPage" in document) || !("pages" in document)) {
+        throw new Error("Incomplete document info.");
+      }
+      return {
+        status: "ready",
+        document: {
+          ...document.name !== void 0 ? { name: document.name } : {},
+          ...document.id !== void 0 ? { id: document.id } : {},
+          ...document.type !== void 0 ? { type: document.type } : {},
+          currentPage: document.currentPage,
+          pages: document.pages
+        }
+      };
+    } catch {
+      await this.connection.disconnect().catch(() => void 0);
+      if (leaseId) await this.manager.release(leaseId);
+      return {
+        status: "roundtrip_failed",
+        message: "Figma \uD50C\uB7EC\uADF8\uC778 \uB4F1\uB85D \uD6C4 \uBB38\uC11C \uC655\uBCF5\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. \uD50C\uB7EC\uADF8\uC778 \uC5F0\uACB0 \uC0C1\uD0DC\uB97C \uD655\uC778\uD574 \uC8FC\uC138\uC694."
+      };
+    }
+  }
+  mapRelayFailure(result) {
+    return {
+      status: result.code,
+      message: result.message
+    };
+  }
+  mapAcquireFailure(status) {
+    if (status === "plugin_not_connected") {
+      return {
+        status,
+        message: "Figma Desktop\uC5D0\uC11C \uB300\uC0C1 \uD30C\uC77C\uC744 \uC5F4\uACE0 Lazy Figma MCP \uD50C\uB7EC\uADF8\uC778\uC744 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694. \uCD5C\uCD08 \uC790\uB3D9 \uC5F0\uACB0\uC774 \uC2E4\uD328\uD588\uB2E4\uBA74 \uD50C\uB7EC\uADF8\uC778\uC758 Connect\uB97C \uB20C\uB7EC \uC7AC\uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694."
+      };
+    }
+    if (status === "plugin_busy") {
+      return {
+        status,
+        message: "\uB2E4\uB978 MCP \uC791\uC5C5\uC774 \uD604\uC7AC Figma \uD50C\uB7EC\uADF8\uC778\uC744 \uC0AC\uC6A9 \uC911\uC785\uB2C8\uB2E4."
+      };
+    }
+    if (status === "plugin_conflict") {
+      return {
+        status,
+        message: "Figma \uD50C\uB7EC\uADF8\uC778\uC744 \uD558\uB098\uB9CC \uB0A8\uAE34 \uB4A4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694."
+      };
+    }
+    return {
+      status: "relay_unhealthy",
+      message: "\uD604\uC7AC MCP presence\uB97C relay\uAC00 \uD655\uC778\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4."
+    };
+  }
+};
+
+// src/mcp_server/managed-tools.ts
+import { z as z3 } from "zod";
+var SECRET_KEYS = /* @__PURE__ */ new Set([
+  "channel",
+  "controlToken",
+  "leaseId",
+  "instanceNonce"
+]);
+function sanitizeManagedResult(value) {
+  if (Array.isArray(value)) return value.map(sanitizeManagedResult);
+  if (!value || typeof value !== "object") return value;
+  const sanitized = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (SECRET_KEYS.has(key)) continue;
+    sanitized[key] = sanitizeManagedResult(child);
+  }
+  return sanitized;
+}
+function textResult(value) {
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(sanitizeManagedResult(value))
+      }
+    ]
+  };
+}
+function registerManagedTools(registrar, workflow) {
+  registrar.tool(
+    "prepare_figma",
+    "Prepare the managed local relay, acquire the single connected Figma plugin internally, and verify a real document roundtrip before design work",
+    {},
+    async () => textResult(await workflow.prepareFigma())
+  );
+  registrar.tool(
+    "get_relay_status",
+    "Read managed relay, MCP presence, plugin, and lease status; this does not start the relay",
+    {},
+    async () => textResult(await workflow.getRelayStatus())
+  );
+  registrar.tool(
+    "shutdown_relay",
+    "Request verified managed relay shutdown without terminating unknown port owners",
+    {
+      force: z3.boolean().optional().describe("Close all managed relay connections when true")
+    },
+    async ({ force }) => textResult(await workflow.shutdownRelay(force))
+  );
+}
+
+// src/mcp_server/mcp-lifecycle.ts
+async function startMcpTransport(options) {
+  const bootstrap = options.bootstrap();
+  void bootstrap.then(options.reportBootstrap, (error) => {
+    options.reportBootstrapError?.(error);
+  });
+  await options.connectTransport();
+  return { bootstrap };
+}
+function createIdempotentCleanup(cleanup) {
+  let cleanupPromise = null;
+  return () => {
+    if (!cleanupPromise) cleanupPromise = cleanup();
+    return cleanupPromise;
+  };
+}
+
+// src/mcp_server/relay-manager.ts
+import { randomBytes as randomBytes2 } from "crypto";
+import { spawn } from "child_process";
+import { dirname, join as join2, resolve } from "path";
+
+// src/relay-contract.ts
+var RELAY_SERVICE_ID = "lazy-figma-mcp-relay";
+var MANAGED_RELAY_PROTOCOL_VERSION = 2;
+var MANAGED_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
+function isValidManagedId(value) {
+  return typeof value === "string" && MANAGED_ID_PATTERN.test(value);
+}
+
+// src/relay-runtime.ts
+import { randomBytes } from "crypto";
+import {
+  mkdir,
+  link,
+  open,
+  readFile as readFile2,
+  rename,
+  unlink
+} from "fs/promises";
+import { tmpdir } from "os";
+import { join, posix, win32 } from "path";
+var STARTUP_LOCK_STALE_MS = 5e3;
+function isMissingFile(error) {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+function isExistingFile(error) {
+  return error instanceof Error && "code" in error && error.code === "EEXIST";
+}
+function defaultIsProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "EPERM";
+  }
+}
+function requirePositiveInteger(value, field) {
+  if (!Number.isInteger(value) || Number(value) <= 0) {
+    throw new Error(`Invalid relay runtime state: ${field}.`);
+  }
+  return Number(value);
+}
+function parseRuntimeState(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid relay runtime state: expected an object.");
+  }
+  const record = value;
+  if (record.protocolVersion !== MANAGED_RELAY_PROTOCOL_VERSION) {
+    throw new Error("Invalid relay runtime state: protocolVersion.");
+  }
+  if (!isValidManagedId(record.instanceNonce)) {
+    throw new Error("Invalid relay runtime state: instanceNonce.");
+  }
+  if (!isValidManagedId(record.controlToken)) {
+    throw new Error("Invalid relay runtime state: controlToken.");
+  }
+  if (typeof record.startedAt !== "string" || Number.isNaN(Date.parse(record.startedAt))) {
+    throw new Error("Invalid relay runtime state: startedAt.");
+  }
+  return {
+    protocolVersion: MANAGED_RELAY_PROTOCOL_VERSION,
+    pid: requirePositiveInteger(record.pid, "pid"),
+    port: requirePositiveInteger(record.port, "port"),
+    instanceNonce: record.instanceNonce,
+    controlToken: record.controlToken,
+    startedAt: record.startedAt
+  };
+}
+function parseRuntimeStateText(text) {
+  try {
+    return parseRuntimeState(JSON.parse(text));
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Invalid relay")) {
+      throw error;
+    }
+    throw new Error("Invalid relay runtime state: malformed JSON.");
+  }
+}
+function parseStartupLock(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid startup lock.");
+  }
+  const record = value;
+  if (!isValidManagedId(record.clientId) || !isValidManagedId(record.nonce)) {
+    throw new Error("Invalid startup lock owner.");
+  }
+  if (!Number.isInteger(record.pid) || Number(record.pid) <= 0 || typeof record.createdAt !== "number" || !Number.isFinite(record.createdAt)) {
+    throw new Error("Invalid startup lock metadata.");
+  }
+  return {
+    pid: Number(record.pid),
+    clientId: record.clientId,
+    nonce: record.nonce,
+    createdAt: record.createdAt
+  };
+}
+function getRelayRuntimePaths(env = process.env, platform = process.platform) {
+  const pathApi = platform === "win32" ? win32 : posix;
+  let directory;
+  if (env.LAZY_FIGMA_RUNTIME_DIR) {
+    directory = pathApi.normalize(env.LAZY_FIGMA_RUNTIME_DIR);
+  } else if (platform === "win32") {
+    if (!env.LOCALAPPDATA) {
+      throw new Error("LOCALAPPDATA is required for the relay runtime.");
+    }
+    directory = pathApi.join(
+      env.LOCALAPPDATA,
+      "LazyFigmaMCP",
+      "runtime"
+    );
+  } else {
+    const base = env.XDG_RUNTIME_DIR || tmpdir();
+    const userSuffix = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+    directory = pathApi.join(base, `lazy-figma-mcp-${userSuffix}`, "runtime");
+  }
+  return {
+    directory,
+    stateFile: pathApi.join(directory, "relay.json"),
+    lockFile: pathApi.join(directory, "relay.lock"),
+    logFile: pathApi.join(directory, "relay.log")
+  };
+}
+function createRelayRuntimeStore(options = {}) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const paths = options.runtimeDir ? getRelayRuntimePaths(
+    { ...env, LAZY_FIGMA_RUNTIME_DIR: options.runtimeDir },
+    platform
+  ) : getRelayRuntimePaths(env, platform);
+  const now = options.now ?? Date.now;
+  const isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
+  const beforeStateRemoval = options.beforeStateRemoval;
+  const beforeStartupLockPublish = options.beforeStartupLockPublish;
+  async function ensureDirectory() {
+    await mkdir(paths.directory, { recursive: true, mode: 448 });
+  }
+  async function readState() {
+    let text;
+    try {
+      text = await readFile2(paths.stateFile, "utf8");
+    } catch (error) {
+      if (isMissingFile(error)) return null;
+      throw error;
+    }
+    return parseRuntimeStateText(text);
+  }
+  async function writeState(state) {
+    const validated = parseRuntimeState(state);
+    await ensureDirectory();
+    const tempFile = join(
+      paths.directory,
+      `relay.json.${process.pid}.${randomBytes(8).toString("hex")}.tmp`
+    );
+    const handle = await open(tempFile, "wx", 384);
+    try {
+      await handle.writeFile(`${JSON.stringify(validated, null, 2)}
+`, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    try {
+      await rename(tempFile, paths.stateFile);
+    } catch (error) {
+      await unlink(tempFile).catch(() => void 0);
+      throw error;
+    }
+  }
+  async function removeStateIfOwned(instanceNonce) {
+    const quarantine = join(
+      paths.directory,
+      `relay.json.${process.pid}.${randomBytes(8).toString("hex")}.removing`
+    );
+    try {
+      await rename(paths.stateFile, quarantine);
+    } catch (error) {
+      if (isMissingFile(error)) return false;
+      throw error;
+    }
+    const restoreQuarantine = async () => {
+      try {
+        await link(quarantine, paths.stateFile);
+      } catch (error) {
+        if (!isExistingFile(error)) throw error;
+      } finally {
+        await unlink(quarantine).catch((error) => {
+          if (!isMissingFile(error)) throw error;
+        });
+      }
+    };
+    let current;
+    try {
+      current = parseRuntimeStateText(await readFile2(quarantine, "utf8"));
+    } catch (error) {
+      await restoreQuarantine();
+      throw error;
+    }
+    if (current.instanceNonce !== instanceNonce) {
+      await restoreQuarantine();
+      return false;
+    }
+    try {
+      await beforeStateRemoval?.();
+    } catch (error) {
+      await restoreQuarantine();
+      throw error;
+    }
+    await unlink(quarantine).catch((error) => {
+      if (!isMissingFile(error)) throw error;
+    });
+    return true;
+  }
+  async function readLock() {
+    try {
+      return parseStartupLock(
+        JSON.parse(await readFile2(paths.lockFile, "utf8"))
+      );
+    } catch (error) {
+      if (isMissingFile(error)) return null;
+      throw error;
+    }
+  }
+  async function removeLockIfOwned(owner) {
+    const current = await readLock().catch(() => null);
+    if (!current || current.clientId !== owner.clientId || current.nonce !== owner.nonce) {
+      return false;
+    }
+    await unlink(paths.lockFile).catch((error) => {
+      if (!isMissingFile(error)) throw error;
+    });
+    return true;
+  }
+  async function tryAcquireStartupLock(owner, allowStaleReclaim = true) {
+    requirePositiveInteger(owner.pid, "lock pid");
+    if (!isValidManagedId(owner.clientId) || !isValidManagedId(owner.nonce)) {
+      throw new Error("Invalid startup lock owner.");
+    }
+    await ensureDirectory();
+    const record = { ...owner, createdAt: now() };
+    const tempFile = join(
+      paths.directory,
+      `relay.lock.${process.pid}.${randomBytes(8).toString("hex")}.tmp`
+    );
+    const handle = await open(tempFile, "wx", 384);
+    try {
+      await handle.writeFile(`${JSON.stringify(record)}
+`, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    let published = false;
+    try {
+      await beforeStartupLockPublish?.();
+      try {
+        await link(tempFile, paths.lockFile);
+        published = true;
+      } catch (error) {
+        if (!isExistingFile(error)) throw error;
+      }
+    } finally {
+      await unlink(tempFile).catch(async (error) => {
+        if (isMissingFile(error)) return;
+        if (published) await removeLockIfOwned(record);
+        throw error;
+      });
+    }
+    if (published) {
+      return {
+        acquired: true,
+        release: async () => {
+          await removeLockIfOwned(record);
+        }
+      };
+    }
+    let existing = null;
+    try {
+      existing = await readLock();
+    } catch {
+      return { acquired: false, owner: null };
+    }
+    if (allowStaleReclaim && existing && now() - existing.createdAt >= STARTUP_LOCK_STALE_MS && !isProcessAlive(existing.pid)) {
+      if (await removeLockIfOwned(existing)) {
+        return await tryAcquireStartupLock(owner, false);
+      }
+    }
+    return { acquired: false, owner: existing };
+  }
+  return {
+    paths,
+    ensureDirectory,
+    readState,
+    writeState,
+    removeStateIfOwned,
+    tryAcquireStartupLock
+  };
+}
+
+// src/mcp_server/relay-manager.ts
+var DEFAULT_RELAY_PORT = 3055;
+var DEFAULT_HEARTBEAT_MS = 3e4;
+var DEFAULT_HEALTH_TIMEOUT_MS = 750;
+var DEFAULT_STARTUP_TIMEOUT_MS = 3e3;
+var STARTUP_POLL_MS = 50;
+function randomId(prefix) {
+  return `${prefix}_${randomBytes2(16).toString("base64url")}`;
+}
+function processIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "EPERM";
+  }
+}
+function defaultDaemonPath() {
+  const entry = process.argv[1] ? resolve(process.argv[1]) : "";
+  if (/server\.(?:js|cjs)$/i.test(entry)) {
+    return join2(dirname(entry), "relay-daemon.js");
+  }
+  return resolve(process.cwd(), "dist", "relay-daemon.js");
+}
+function isRelayPublicStatus(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const status = value;
+  return typeof status.running === "boolean" && (typeof status.protocolVersion === "number" || status.protocolVersion === null) && typeof status.presenceCount === "number" && typeof status.pluginConnected === "boolean" && typeof status.pluginConflict === "boolean" && typeof status.leaseActive === "boolean";
+}
+var RelayManager = class {
+  clientId = randomId("mcp");
+  port;
+  heartbeatMs;
+  healthTimeoutMs;
+  startupTimeoutMs;
+  daemonPath;
+  daemonEnvironment;
+  fetchImpl;
+  sleep;
+  spawnDaemonImpl;
+  logger;
+  runtime;
+  ensureInFlight = null;
+  bootstrapPromise = null;
+  heartbeatTimer = null;
+  heartbeatInFlight = null;
+  verifiedState = null;
+  presenceInstanceNonce = null;
+  disposed = false;
+  lifecycleGeneration = 0;
+  constructor(options = {}) {
+    this.port = options.port ?? DEFAULT_RELAY_PORT;
+    this.heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
+    this.healthTimeoutMs = options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
+    this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    this.daemonPath = options.daemonPath ?? defaultDaemonPath();
+    this.daemonEnvironment = options.daemonEnvironment ?? {};
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.sleep = options.sleep ?? ((durationMs) => Bun.sleep(durationMs));
+    this.logger = options.logger ?? console;
+    this.runtime = createRelayRuntimeStore(options);
+    this.spawnDaemonImpl = options.spawnDaemon ?? ((context) => this.spawnDetachedDaemon(context));
+  }
+  bootstrap() {
+    if (!this.bootstrapPromise) this.bootstrapPromise = this.ensureReady();
+    return this.bootstrapPromise;
+  }
+  ensureReady(timeoutMs = this.startupTimeoutMs) {
+    if (this.ensureInFlight) return this.ensureInFlight;
+    this.disposed = false;
+    const generation = this.lifecycleGeneration;
+    const pending = this.ensureReadyInternal(timeoutMs, generation);
+    this.ensureInFlight = pending;
+    const clearInFlight = () => {
+      if (this.ensureInFlight === pending) this.ensureInFlight = null;
+    };
+    void pending.then(clearInFlight, clearInFlight);
+    return pending;
+  }
+  async inspect() {
+    return (await this.classifyRelay()).result;
+  }
+  async acquire(requestedChannel) {
+    const state = this.requireVerifiedState();
+    const response = await this.controlRequest(state, "/control/acquire", {
+      method: "POST",
+      body: JSON.stringify({
+        clientId: this.clientId,
+        ...requestedChannel ? { requestedChannel } : {}
+      })
+    });
+    const body = await this.readJson(response);
+    if (response.status === 200) {
+      const acquired = body;
+      if (acquired.status !== "acquired" || typeof acquired.channel !== "string" || !isValidManagedId(acquired.leaseId) || typeof acquired.expiresAt !== "number") {
+        throw new Error("Relay returned a malformed acquire response.");
+      }
+      return {
+        status: "acquired",
+        channel: acquired.channel,
+        leaseId: acquired.leaseId,
+        expiresAt: acquired.expiresAt
+      };
+    }
+    const status = body.status;
+    if (status === "plugin_not_connected" || status === "plugin_busy" || status === "plugin_conflict" || status === "presence_required") {
+      return { status };
+    }
+    throw new Error("Relay acquire request failed.");
+  }
+  async release(leaseId) {
+    if (!this.verifiedState) return;
+    await this.controlRequest(this.verifiedState, "/control/release", {
+      method: "POST",
+      body: JSON.stringify({ clientId: this.clientId, leaseId })
+    }).catch(() => void 0);
+  }
+  async shutdown(force = false) {
+    const state = this.requireVerifiedState();
+    const response = await this.controlRequest(state, "/control/shutdown", {
+      method: "POST",
+      body: JSON.stringify({ clientId: this.clientId, force })
+    });
+    return await this.readJson(response);
+  }
+  async dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.lifecycleGeneration += 1;
+    this.bootstrapPromise = null;
+    this.stopHeartbeat();
+    const bootstrap = this.ensureInFlight;
+    const heartbeat = this.heartbeatInFlight;
+    const pendingOperations = [];
+    if (bootstrap) pendingOperations.push(bootstrap);
+    if (heartbeat) pendingOperations.push(heartbeat);
+    await Promise.allSettled(pendingOperations);
+    const state = this.verifiedState;
+    this.verifiedState = null;
+    this.presenceInstanceNonce = null;
+    if (state) await this.removePresence(state);
+  }
+  async ensureReadyInternal(timeoutMs, generation) {
+    const initial = await this.classifyRelay();
+    if (!this.isActiveGeneration(generation)) {
+      return this.disposedDuringBootstrapResult();
+    }
+    if (initial.result.code === "ready" && initial.state) {
+      return await this.activate(initial.state, generation);
+    }
+    if (initial.result.code === "ready") {
+      return {
+        code: "relay_unhealthy",
+        running: true,
+        message: "Managed relay is ready without verified runtime state."
+      };
+    }
+    if (initial.result.code !== "not_running") {
+      return initial.result;
+    }
+    const lockNonce = randomId("lock");
+    if (!this.isActiveGeneration(generation)) {
+      return this.disposedDuringBootstrapResult();
+    }
+    const lock = await this.runtime.tryAcquireStartupLock({
+      pid: process.pid,
+      clientId: this.clientId,
+      nonce: lockNonce
+    });
+    const deadline = Date.now() + timeoutMs;
+    if (!this.isActiveGeneration(generation)) {
+      if (lock.acquired) await lock.release();
+      return this.disposedDuringBootstrapResult();
+    }
+    if (!lock.acquired) {
+      return await this.waitForReady(deadline, generation);
+    }
+    try {
+      const afterLock = await this.classifyRelay();
+      if (!this.isActiveGeneration(generation)) {
+        return this.disposedDuringBootstrapResult();
+      }
+      if (afterLock.result.code === "ready" && afterLock.state) {
+        return await this.activate(afterLock.state, generation);
+      }
+      if (afterLock.result.code === "ready") {
+        return {
+          code: "relay_unhealthy",
+          running: true,
+          message: "Managed relay is ready without verified runtime state."
+        };
+      }
+      if (afterLock.result.code !== "not_running") {
+        return afterLock.result;
+      }
+      if (!this.isActiveGeneration(generation)) {
+        return this.disposedDuringBootstrapResult();
+      }
+      try {
+        await this.spawnDaemonImpl({
+          daemonPath: this.daemonPath,
+          runtimeDir: this.runtime.paths.directory,
+          port: this.port,
+          environment: this.daemonEnvironment
+        });
+        if (!this.isActiveGeneration(generation)) {
+          return this.disposedDuringBootstrapResult();
+        }
+      } catch (error) {
+        this.logger.warn(
+          `Could not start managed relay daemon: ${error instanceof Error ? error.message : String(error)}`
+        );
+        return {
+          code: "relay_unhealthy",
+          running: false,
+          message: "Managed relay daemon could not be started."
+        };
+      }
+      return await this.waitForReady(deadline, generation);
+    } finally {
+      await lock.release();
+    }
+  }
+  async waitForReady(deadline, generation) {
+    let lastResult = {
+      code: "not_running",
+      running: false,
+      protocolVersion: null
+    };
+    while (Date.now() <= deadline) {
+      if (!this.isActiveGeneration(generation)) {
+        return this.disposedDuringBootstrapResult();
+      }
+      const classification = await this.classifyRelay();
+      if (!this.isActiveGeneration(generation)) {
+        return this.disposedDuringBootstrapResult();
+      }
+      lastResult = classification.result;
+      if (lastResult.code === "ready" && classification.state) {
+        return await this.activate(classification.state, generation);
+      }
+      if (lastResult.code === "ready") {
+        return {
+          code: "relay_unhealthy",
+          running: true,
+          message: "Managed relay is ready without verified runtime state."
+        };
+      }
+      if (lastResult.code !== "not_running" && lastResult.code !== "relay_unhealthy") {
+        return lastResult;
+      }
+      if (Date.now() >= deadline) break;
+      await this.sleep(STARTUP_POLL_MS);
+    }
+    return {
+      code: "relay_unhealthy",
+      running: lastResult.running,
+      message: "Managed relay did not become ready before the startup timeout."
+    };
+  }
+  async activate(state, generation) {
+    if (!this.isActiveGeneration(generation)) {
+      return this.disposedDuringBootstrapResult();
+    }
+    if (this.presenceInstanceNonce !== state.instanceNonce) {
+      await this.sendPresence(state);
+      if (!this.isActiveGeneration(generation)) {
+        await this.removePresence(state);
+        return this.disposedDuringBootstrapResult();
+      }
+      this.verifiedState = state;
+      this.presenceInstanceNonce = state.instanceNonce;
+      this.startHeartbeat(generation);
+    } else {
+      this.verifiedState = state;
+    }
+    return {
+      code: "ready",
+      running: true,
+      protocolVersion: MANAGED_RELAY_PROTOCOL_VERSION,
+      port: state.port
+    };
+  }
+  startHeartbeat(generation) {
+    if (this.heartbeatTimer) return;
+    this.heartbeatTimer = setInterval(() => {
+      const state = this.verifiedState;
+      if (!state || !this.isActiveGeneration(generation)) {
+        this.stopHeartbeat();
+        return;
+      }
+      if (this.heartbeatInFlight) return;
+      const pending = this.refreshPresence(state, generation);
+      this.heartbeatInFlight = pending;
+      void pending.then(
+        () => {
+          if (this.heartbeatInFlight === pending) {
+            this.heartbeatInFlight = null;
+          }
+        },
+        () => {
+          if (this.heartbeatInFlight === pending) {
+            this.heartbeatInFlight = null;
+          }
+        }
+      );
+    }, this.heartbeatMs);
+  }
+  stopHeartbeat() {
+    if (!this.heartbeatTimer) return;
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+  }
+  async sendPresence(state) {
+    const response = await this.controlRequest(state, "/control/presence", {
+      method: "POST",
+      body: JSON.stringify({ clientId: this.clientId })
+    });
+    if (!response.ok) throw new Error("Relay rejected MCP presence.");
+  }
+  async refreshPresence(state, generation) {
+    try {
+      await this.sendPresence(state);
+      if (!this.isActiveGeneration(generation)) {
+        await this.removePresence(state);
+      } else if (this.verifiedState?.instanceNonce === state.instanceNonce) {
+        this.presenceInstanceNonce = state.instanceNonce;
+      }
+    } catch (error) {
+      if (this.presenceInstanceNonce === state.instanceNonce) {
+        this.presenceInstanceNonce = null;
+      }
+      this.logger.warn(
+        `Relay presence heartbeat failed: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+  async removePresence(state) {
+    await this.controlRequest(
+      state,
+      `/control/presence/${encodeURIComponent(this.clientId)}`,
+      { method: "DELETE" }
+    ).catch(() => void 0);
+  }
+  isActiveGeneration(generation) {
+    return !this.disposed && generation === this.lifecycleGeneration;
+  }
+  disposedDuringBootstrapResult() {
+    return {
+      code: "relay_unhealthy",
+      running: true,
+      message: "MCP relay manager was disposed during bootstrap."
+    };
+  }
+  async classifyRelay() {
+    let state = null;
+    let stateInvalid = false;
+    try {
+      state = await this.runtime.readState();
+    } catch {
+      stateInvalid = true;
+    }
+    const health = await this.fetchWithTimeout(
+      `http://127.0.0.1:${this.port}/healthz`
+    );
+    if (!health.response) {
+      if (health.timedOut) {
+        return {
+          result: {
+            code: state ? "relay_unhealthy" : "relay_port_conflict",
+            running: true,
+            message: "Port 3055 accepts no verifiable relay health response."
+          }
+        };
+      }
+      if (state) {
+        if (processIsAlive(state.pid)) {
+          return {
+            result: {
+              code: "relay_unhealthy",
+              running: false,
+              message: "Managed relay state exists but its listener is unavailable."
+            }
+          };
+        }
+        await this.runtime.removeStateIfOwned(state.instanceNonce);
+        state = null;
+      }
+      return {
+        result: {
+          code: "not_running",
+          running: false,
+          protocolVersion: null
+        }
+      };
+    }
+    const healthBody = await this.readJson(health.response).catch(() => null);
+    if (healthBody && typeof healthBody === "object" && !Array.isArray(healthBody) && healthBody.service === RELAY_SERVICE_ID) {
+      const protocolVersion = healthBody.protocolVersion;
+      if (protocolVersion !== MANAGED_RELAY_PROTOCOL_VERSION) {
+        return {
+          result: {
+            code: "protocol_mismatch",
+            running: true,
+            protocolVersion: typeof protocolVersion === "number" ? protocolVersion : void 0,
+            message: "Managed relay protocol version does not match the MCP."
+          }
+        };
+      }
+      const nonce = healthBody.instanceNonce;
+      if (stateInvalid || !state || state.port !== this.port || state.instanceNonce !== nonce) {
+        return {
+          result: {
+            code: "relay_unhealthy",
+            running: true,
+            message: "Managed relay health does not match its runtime state."
+          }
+        };
+      }
+      const statusResponse = await this.fetchWithTimeout(
+        `http://127.0.0.1:${this.port}/control/status`,
+        {
+          headers: { authorization: `Bearer ${state.controlToken}` }
+        }
+      );
+      if (!statusResponse.response?.ok) {
+        return {
+          result: {
+            code: "relay_unhealthy",
+            running: true,
+            message: "Managed relay control authentication failed."
+          }
+        };
+      }
+      const status = await this.readJson(statusResponse.response).catch(
+        () => null
+      );
+      if (!isRelayPublicStatus(status)) {
+        return {
+          result: {
+            code: "relay_unhealthy",
+            running: true,
+            message: "Managed relay returned an invalid status response."
+          }
+        };
+      }
+      return {
+        state,
+        result: {
+          code: "ready",
+          running: true,
+          protocolVersion: MANAGED_RELAY_PROTOCOL_VERSION,
+          status
+        }
+      };
+    }
+    const root = await this.fetchWithTimeout(
+      `http://127.0.0.1:${this.port}/`
+    );
+    if (root.response) {
+      if (root.response.body.trim() === "WebSocket relay running") {
+        return {
+          result: {
+            code: "legacy_relay_detected",
+            running: true,
+            message: "A legacy Lazy Figma relay is using the configured port."
+          }
+        };
+      }
+    }
+    return {
+      result: {
+        code: "relay_port_conflict",
+        running: true,
+        message: "The relay port is occupied by an unrelated service."
+      }
+    };
+  }
+  async fetchWithTimeout(input, init = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.healthTimeoutMs);
+    try {
+      const response = await this.fetchImpl(input, {
+        ...init,
+        signal: controller.signal
+      });
+      return {
+        response: {
+          ok: response.ok,
+          status: response.status,
+          body: await response.text()
+        },
+        timedOut: false
+      };
+    } catch {
+      return { response: null, timedOut: controller.signal.aborted };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async controlRequest(state, path, init) {
+    const headers = new Headers(init.headers);
+    headers.set("authorization", `Bearer ${state.controlToken}`);
+    if (init.body) headers.set("content-type", "application/json");
+    const result = await this.fetchWithTimeout(
+      `http://127.0.0.1:${state.port}${path}`,
+      { ...init, headers }
+    );
+    if (!result.response) {
+      throw new Error(
+        result.timedOut ? "Relay control request timed out." : "Relay control request failed."
+      );
+    }
+    return result.response;
+  }
+  async readJson(response) {
+    return JSON.parse(response.body);
+  }
+  requireVerifiedState() {
+    if (!this.verifiedState || this.presenceInstanceNonce !== this.verifiedState.instanceNonce) {
+      throw new Error("Managed relay is not ready for this MCP.");
+    }
+    return this.verifiedState;
+  }
+  spawnDetachedDaemon(context) {
+    const child = spawn(process.execPath, ["run", context.daemonPath], {
+      cwd: process.cwd(),
+      detached: true,
+      windowsHide: true,
+      stdio: "ignore",
+      env: {
+        ...process.env,
+        ...context.environment,
+        LAZY_FIGMA_RUNTIME_DIR: context.runtimeDir,
+        LAZY_FIGMA_RELAY_PORT: String(context.port)
+      }
+    });
+    child.unref();
+    this.logger.info("Started detached Lazy Figma relay daemon.");
+  }
+};
+
 // src/mcp_server/server.ts
 var debugLoggingEnabled = process.env.FIGMA_MCP_DEBUG === "1";
 var logger = {
@@ -258,17 +1488,26 @@ var logger = {
   error: (message) => process.stderr.write(`[ERROR] ${message}
 `)
 };
-var ws = null;
-var pendingRequests = /* @__PURE__ */ new Map();
-var currentChannel = null;
 var server = new McpServer({
   name: "LazyFigmaMCP",
   version: "1.0.0"
 });
-var args = process.argv.slice(2);
-var serverArg = args.find((arg) => arg.startsWith("--server="));
-var serverUrl = serverArg ? serverArg.split("=")[1] : "localhost";
-var WS_URL = serverUrl === "localhost" ? `ws://${serverUrl}` : `wss://${serverUrl}`;
+var configuredRelayPort = Number(
+  process.env.LAZY_FIGMA_RELAY_PORT ?? process.env.FIGMA_MCP_PORT ?? "3055"
+);
+var relayManager = new RelayManager({
+  port: Number.isInteger(configuredRelayPort) && configuredRelayPort > 0 ? configuredRelayPort : 3055,
+  logger
+});
+var figmaConnection = new FigmaConnection({ logger });
+var managedWorkflow = new ManagedFigmaWorkflow(
+  relayManager,
+  figmaConnection
+);
+registerManagedTools(server, managedWorkflow);
+function sendCommandToFigma(command, params = {}, timeoutMs = 3e4) {
+  return figmaConnection.sendCommand(command, params, timeoutMs);
+}
 server.tool(
   "get_document_info",
   "Get the current page summary and the full Figma page metadata index without loading other page contents",
@@ -395,7 +1634,7 @@ server.tool(
   "get_node_info",
   "Get detailed information about a specific node in Figma",
   {
-    nodeId: z3.string().describe("The ID of the node to get information about")
+    nodeId: z4.string().describe("The ID of the node to get information about")
   },
   async ({ nodeId }) => {
     try {
@@ -499,7 +1738,7 @@ server.tool(
   "get_nodes_info",
   "Get detailed information about multiple nodes in Figma",
   {
-    nodeIds: z3.array(z3.string()).describe("Array of node IDs to get information about")
+    nodeIds: z4.array(z4.string()).describe("Array of node IDs to get information about")
   },
   async ({ nodeIds }) => {
     try {
@@ -533,12 +1772,12 @@ server.tool(
   "create_rectangle",
   "Create a new rectangle in Figma",
   {
-    x: z3.number().describe("X position"),
-    y: z3.number().describe("Y position"),
-    width: z3.number().describe("Width of the rectangle"),
-    height: z3.number().describe("Height of the rectangle"),
-    name: z3.string().optional().describe("Optional name for the rectangle"),
-    parentId: z3.string().optional().describe("Optional parent node ID to append the rectangle to"),
+    x: z4.number().describe("X position"),
+    y: z4.number().describe("Y position"),
+    width: z4.number().describe("Width of the rectangle"),
+    height: z4.number().describe("Height of the rectangle"),
+    name: z4.string().optional().describe("Optional name for the rectangle"),
+    parentId: z4.string().optional().describe("Optional parent node ID to append the rectangle to"),
     pageId: pageIdField.optional().describe(
       "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
     )
@@ -578,39 +1817,39 @@ server.tool(
   "create_frame",
   "Create a new frame in Figma",
   {
-    x: z3.number().describe("X position"),
-    y: z3.number().describe("Y position"),
-    width: z3.number().describe("Width of the frame"),
-    height: z3.number().describe("Height of the frame"),
-    name: z3.string().optional().describe("Optional name for the frame"),
-    parentId: z3.string().optional().describe("Optional parent node ID to append the frame to"),
+    x: z4.number().describe("X position"),
+    y: z4.number().describe("Y position"),
+    width: z4.number().describe("Width of the frame"),
+    height: z4.number().describe("Height of the frame"),
+    name: z4.string().optional().describe("Optional name for the frame"),
+    parentId: z4.string().optional().describe("Optional parent node ID to append the frame to"),
     pageId: pageIdField.optional().describe(
       "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
     ),
-    fillColor: z3.object({
-      r: z3.number().min(0).max(1).describe("Red component (0-1)"),
-      g: z3.number().min(0).max(1).describe("Green component (0-1)"),
-      b: z3.number().min(0).max(1).describe("Blue component (0-1)"),
-      a: z3.number().min(0).max(1).optional().describe("Alpha component (0-1)")
+    fillColor: z4.object({
+      r: z4.number().min(0).max(1).describe("Red component (0-1)"),
+      g: z4.number().min(0).max(1).describe("Green component (0-1)"),
+      b: z4.number().min(0).max(1).describe("Blue component (0-1)"),
+      a: z4.number().min(0).max(1).optional().describe("Alpha component (0-1)")
     }).optional().describe("Fill color in RGBA format"),
-    strokeColor: z3.object({
-      r: z3.number().min(0).max(1).describe("Red component (0-1)"),
-      g: z3.number().min(0).max(1).describe("Green component (0-1)"),
-      b: z3.number().min(0).max(1).describe("Blue component (0-1)"),
-      a: z3.number().min(0).max(1).optional().describe("Alpha component (0-1)")
+    strokeColor: z4.object({
+      r: z4.number().min(0).max(1).describe("Red component (0-1)"),
+      g: z4.number().min(0).max(1).describe("Green component (0-1)"),
+      b: z4.number().min(0).max(1).describe("Blue component (0-1)"),
+      a: z4.number().min(0).max(1).optional().describe("Alpha component (0-1)")
     }).optional().describe("Stroke color in RGBA format"),
-    strokeWeight: z3.number().positive().optional().describe("Stroke weight"),
-    layoutMode: z3.enum(["NONE", "HORIZONTAL", "VERTICAL"]).optional().describe("Auto-layout mode for the frame"),
-    layoutWrap: z3.enum(["NO_WRAP", "WRAP"]).optional().describe("Whether the auto-layout frame wraps its children"),
-    paddingTop: z3.number().optional().describe("Top padding for auto-layout frame"),
-    paddingRight: z3.number().optional().describe("Right padding for auto-layout frame"),
-    paddingBottom: z3.number().optional().describe("Bottom padding for auto-layout frame"),
-    paddingLeft: z3.number().optional().describe("Left padding for auto-layout frame"),
-    primaryAxisAlignItems: z3.enum(["MIN", "MAX", "CENTER", "SPACE_BETWEEN"]).optional().describe("Primary axis alignment for auto-layout frame. Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
-    counterAxisAlignItems: z3.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment for auto-layout frame"),
-    layoutSizingHorizontal: z3.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode for auto-layout frame"),
-    layoutSizingVertical: z3.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode for auto-layout frame"),
-    itemSpacing: z3.number().optional().describe("Distance between children in auto-layout frame. Note: This value will be ignored if primaryAxisAlignItems is set to SPACE_BETWEEN.")
+    strokeWeight: z4.number().positive().optional().describe("Stroke weight"),
+    layoutMode: z4.enum(["NONE", "HORIZONTAL", "VERTICAL"]).optional().describe("Auto-layout mode for the frame"),
+    layoutWrap: z4.enum(["NO_WRAP", "WRAP"]).optional().describe("Whether the auto-layout frame wraps its children"),
+    paddingTop: z4.number().optional().describe("Top padding for auto-layout frame"),
+    paddingRight: z4.number().optional().describe("Right padding for auto-layout frame"),
+    paddingBottom: z4.number().optional().describe("Bottom padding for auto-layout frame"),
+    paddingLeft: z4.number().optional().describe("Left padding for auto-layout frame"),
+    primaryAxisAlignItems: z4.enum(["MIN", "MAX", "CENTER", "SPACE_BETWEEN"]).optional().describe("Primary axis alignment for auto-layout frame. Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
+    counterAxisAlignItems: z4.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment for auto-layout frame"),
+    layoutSizingHorizontal: z4.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode for auto-layout frame"),
+    layoutSizingVertical: z4.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode for auto-layout frame"),
+    itemSpacing: z4.number().optional().describe("Distance between children in auto-layout frame. Note: This value will be ignored if primaryAxisAlignItems is set to SPACE_BETWEEN.")
   },
   async ({
     x,
@@ -684,19 +1923,19 @@ server.tool(
   "create_text",
   "Create a new text element in Figma",
   {
-    x: z3.number().describe("X position"),
-    y: z3.number().describe("Y position"),
-    text: z3.string().describe("Text content"),
-    fontSize: z3.number().optional().describe("Font size (default: 14)"),
-    fontWeight: z3.number().optional().describe("Font weight (e.g., 400 for Regular, 700 for Bold)"),
-    fontColor: z3.object({
-      r: z3.number().min(0).max(1).describe("Red component (0-1)"),
-      g: z3.number().min(0).max(1).describe("Green component (0-1)"),
-      b: z3.number().min(0).max(1).describe("Blue component (0-1)"),
-      a: z3.number().min(0).max(1).optional().describe("Alpha component (0-1)")
+    x: z4.number().describe("X position"),
+    y: z4.number().describe("Y position"),
+    text: z4.string().describe("Text content"),
+    fontSize: z4.number().optional().describe("Font size (default: 14)"),
+    fontWeight: z4.number().optional().describe("Font weight (e.g., 400 for Regular, 700 for Bold)"),
+    fontColor: z4.object({
+      r: z4.number().min(0).max(1).describe("Red component (0-1)"),
+      g: z4.number().min(0).max(1).describe("Green component (0-1)"),
+      b: z4.number().min(0).max(1).describe("Blue component (0-1)"),
+      a: z4.number().min(0).max(1).optional().describe("Alpha component (0-1)")
     }).optional().describe("Font color in RGBA format"),
-    name: z3.string().optional().describe("Semantic layer name for the text node"),
-    parentId: z3.string().optional().describe("Optional parent node ID to append the text to"),
+    name: z4.string().optional().describe("Semantic layer name for the text node"),
+    parentId: z4.string().optional().describe("Optional parent node ID to append the text to"),
     pageId: pageIdField.optional().describe(
       "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
     )
@@ -739,11 +1978,11 @@ server.tool(
   "set_fill_color",
   "Set the fill color of a node in Figma can be TextNode or FrameNode",
   {
-    nodeId: z3.string().describe("The ID of the node to modify"),
-    r: z3.number().min(0).max(1).describe("Red component (0-1)"),
-    g: z3.number().min(0).max(1).describe("Green component (0-1)"),
-    b: z3.number().min(0).max(1).describe("Blue component (0-1)"),
-    a: z3.number().min(0).max(1).optional().describe("Alpha component (0-1)")
+    nodeId: z4.string().describe("The ID of the node to modify"),
+    r: z4.number().min(0).max(1).describe("Red component (0-1)"),
+    g: z4.number().min(0).max(1).describe("Green component (0-1)"),
+    b: z4.number().min(0).max(1).describe("Blue component (0-1)"),
+    a: z4.number().min(0).max(1).optional().describe("Alpha component (0-1)")
   },
   async ({ nodeId, r, g, b, a }) => {
     try {
@@ -776,12 +2015,12 @@ server.tool(
   "set_stroke_color",
   "Set the stroke color of a node in Figma",
   {
-    nodeId: z3.string().describe("The ID of the node to modify"),
-    r: z3.number().min(0).max(1).describe("Red component (0-1)"),
-    g: z3.number().min(0).max(1).describe("Green component (0-1)"),
-    b: z3.number().min(0).max(1).describe("Blue component (0-1)"),
-    a: z3.number().min(0).max(1).optional().describe("Alpha component (0-1)"),
-    weight: z3.number().positive().optional().describe("Stroke weight")
+    nodeId: z4.string().describe("The ID of the node to modify"),
+    r: z4.number().min(0).max(1).describe("Red component (0-1)"),
+    g: z4.number().min(0).max(1).describe("Green component (0-1)"),
+    b: z4.number().min(0).max(1).describe("Blue component (0-1)"),
+    a: z4.number().min(0).max(1).optional().describe("Alpha component (0-1)"),
+    weight: z4.number().positive().optional().describe("Stroke weight")
   },
   async ({ nodeId, r, g, b, a, weight }) => {
     try {
@@ -815,9 +2054,9 @@ server.tool(
   "move_node",
   "Move a node to a new position in Figma",
   {
-    nodeId: z3.string().describe("The ID of the node to move"),
-    x: z3.number().describe("New X position"),
-    y: z3.number().describe("New Y position")
+    nodeId: z4.string().describe("The ID of the node to move"),
+    x: z4.number().describe("New X position"),
+    y: z4.number().describe("New Y position")
   },
   async ({ nodeId, x, y }) => {
     try {
@@ -847,9 +2086,9 @@ server.tool(
   "clone_node",
   "Clone an existing node in Figma",
   {
-    nodeId: z3.string().describe("The ID of the node to clone"),
-    x: z3.number().optional().describe("New X position for the clone"),
-    y: z3.number().optional().describe("New Y position for the clone")
+    nodeId: z4.string().describe("The ID of the node to clone"),
+    x: z4.number().optional().describe("New X position for the clone"),
+    y: z4.number().optional().describe("New Y position for the clone")
   },
   async ({ nodeId, x, y }) => {
     try {
@@ -879,9 +2118,9 @@ server.tool(
   "resize_node",
   "Resize a node in Figma",
   {
-    nodeId: z3.string().describe("The ID of the node to resize"),
-    width: z3.number().positive().describe("New width"),
-    height: z3.number().positive().describe("New height")
+    nodeId: z4.string().describe("The ID of the node to resize"),
+    width: z4.number().positive().describe("New width"),
+    height: z4.number().positive().describe("New height")
   },
   async ({ nodeId, width, height }) => {
     try {
@@ -915,7 +2154,7 @@ server.tool(
   "delete_node",
   "Delete a node from Figma",
   {
-    nodeId: z3.string().describe("The ID of the node to delete")
+    nodeId: z4.string().describe("The ID of the node to delete")
   },
   async ({ nodeId }) => {
     try {
@@ -944,7 +2183,7 @@ server.tool(
   "delete_multiple_nodes",
   "Delete multiple nodes from Figma at once",
   {
-    nodeIds: z3.array(z3.string()).describe("Array of node IDs to delete")
+    nodeIds: z4.array(z4.string()).describe("Array of node IDs to delete")
   },
   async ({ nodeIds }) => {
     try {
@@ -973,9 +2212,9 @@ server.tool(
   "export_node_as_image",
   "Export a node as an image from Figma",
   {
-    nodeId: z3.string().describe("The ID of the node to export"),
-    format: z3.enum(["PNG", "JPG", "SVG", "PDF"]).optional().describe("Export format"),
-    scale: z3.number().positive().optional().describe("Export scale")
+    nodeId: z4.string().describe("The ID of the node to export"),
+    format: z4.enum(["PNG", "JPG", "SVG", "PDF"]).optional().describe("Export format"),
+    scale: z4.number().positive().optional().describe("Export scale")
   },
   async ({ nodeId, format, scale }) => {
     try {
@@ -1010,8 +2249,8 @@ server.tool(
   "set_text_content",
   "Set the text content of an existing text node in Figma",
   {
-    nodeId: z3.string().describe("The ID of the text node to modify"),
-    text: z3.string().describe("New text content")
+    nodeId: z4.string().describe("The ID of the text node to modify"),
+    text: z4.string().describe("New text content")
   },
   async ({ nodeId, text }) => {
     try {
@@ -1097,8 +2336,8 @@ server.tool(
   "get_annotations",
   "Get all annotations in the current document or specific node",
   {
-    nodeId: z3.string().describe("node ID to get annotations for specific node"),
-    includeCategories: z3.boolean().optional().default(true).describe("Whether to include category information")
+    nodeId: z4.string().describe("node ID to get annotations for specific node"),
+    includeCategories: z4.boolean().optional().default(true).describe("Whether to include category information")
   },
   async ({ nodeId, includeCategories }) => {
     try {
@@ -1130,12 +2369,12 @@ server.tool(
   "set_annotation",
   "Create or update an annotation",
   {
-    nodeId: z3.string().describe("The ID of the node to annotate"),
-    annotationId: z3.string().optional().describe("The ID of the annotation to update (if updating existing annotation)"),
-    labelMarkdown: z3.string().describe("The annotation text in markdown format"),
-    categoryId: z3.string().optional().describe("The ID of the annotation category"),
-    properties: z3.array(z3.object({
-      type: z3.string()
+    nodeId: z4.string().describe("The ID of the node to annotate"),
+    annotationId: z4.string().optional().describe("The ID of the annotation to update (if updating existing annotation)"),
+    labelMarkdown: z4.string().describe("The annotation text in markdown format"),
+    categoryId: z4.string().optional().describe("The ID of the annotation category"),
+    properties: z4.array(z4.object({
+      type: z4.string()
     })).optional().describe("Additional properties for the annotation")
   },
   async ({ nodeId, annotationId, labelMarkdown, categoryId, properties }) => {
@@ -1171,15 +2410,15 @@ server.tool(
   "set_multiple_annotations",
   "Set multiple annotations parallelly in a node",
   {
-    nodeId: z3.string().describe("The ID of the node containing the elements to annotate"),
-    annotations: z3.array(
-      z3.object({
-        nodeId: z3.string().describe("The ID of the node to annotate"),
-        labelMarkdown: z3.string().describe("The annotation text in markdown format"),
-        categoryId: z3.string().optional().describe("The ID of the annotation category"),
-        annotationId: z3.string().optional().describe("The ID of the annotation to update (if updating existing annotation)"),
-        properties: z3.array(z3.object({
-          type: z3.string()
+    nodeId: z4.string().describe("The ID of the node containing the elements to annotate"),
+    annotations: z4.array(
+      z4.object({
+        nodeId: z4.string().describe("The ID of the node to annotate"),
+        labelMarkdown: z4.string().describe("The annotation text in markdown format"),
+        categoryId: z4.string().optional().describe("The ID of the annotation category"),
+        annotationId: z4.string().optional().describe("The ID of the annotation to update (if updating existing annotation)"),
+        properties: z4.array(z4.object({
+          type: z4.string()
         })).optional().describe("Additional properties for the annotation")
       })
     ).describe("Array of annotations to apply")
@@ -1250,11 +2489,11 @@ server.tool(
   "create_component_instance",
   "Create an instance of a component in Figma. For LOCAL components (from get_local_components), use componentId with the id field. For published LIBRARY components, use componentKey with the publishedKey field.",
   {
-    componentId: z3.string().optional().describe("ID of a local component (use the id field from get_local_components result). Use this for unpublished/local components."),
-    componentKey: z3.string().optional().describe("Key of a published library component to instantiate (use the publishedKey field from get_local_components result). Only works for published components."),
-    x: z3.number().describe("X position"),
-    y: z3.number().describe("Y position"),
-    parentId: z3.string().optional().describe("Optional parent node ID to place the instance into"),
+    componentId: z4.string().optional().describe("ID of a local component (use the id field from get_local_components result). Use this for unpublished/local components."),
+    componentKey: z4.string().optional().describe("Key of a published library component to instantiate (use the publishedKey field from get_local_components result). Only works for published components."),
+    x: z4.number().describe("X position"),
+    y: z4.number().describe("Y position"),
+    parentId: z4.string().optional().describe("Optional parent node ID to place the instance into"),
     pageId: pageIdField.optional().describe(
       "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
     )
@@ -1294,7 +2533,7 @@ server.tool(
   "get_instance_overrides",
   "Get all override properties from a selected component instance. These overrides can be applied to other instances, which will swap them to match the source component.",
   {
-    nodeId: z3.string().optional().describe("Optional ID of the component instance to get overrides from. If not provided, currently selected instance will be used.")
+    nodeId: z4.string().optional().describe("Optional ID of the component instance to get overrides from. If not provided, currently selected instance will be used.")
   },
   async ({ nodeId }) => {
     try {
@@ -1326,8 +2565,8 @@ server.tool(
   "set_instance_overrides",
   "Apply previously copied overrides to selected component instances. Target instances will be swapped to the source component and all copied override properties will be applied.",
   {
-    sourceInstanceId: z3.string().describe("ID of the source component instance"),
-    targetNodeIds: z3.array(z3.string()).describe("Array of target instance IDs. Currently selected instances will be used.")
+    sourceInstanceId: z4.string().describe("ID of the source component instance"),
+    targetNodeIds: z4.array(z4.string()).describe("Array of target instance IDs. Currently selected instances will be used.")
   },
   async ({ sourceInstanceId, targetNodeIds }) => {
     try {
@@ -1372,9 +2611,9 @@ server.tool(
   "set_corner_radius",
   "Set the corner radius of a node in Figma",
   {
-    nodeId: z3.string().describe("The ID of the node to modify"),
-    radius: z3.number().min(0).describe("Corner radius value"),
-    corners: z3.array(z3.boolean()).length(4).optional().describe(
+    nodeId: z4.string().describe("The ID of the node to modify"),
+    radius: z4.number().min(0).describe("Corner radius value"),
+    corners: z4.array(z4.boolean()).length(4).optional().describe(
       "Optional array of 4 booleans to specify which corners to round [topLeft, topRight, bottomRight, bottomLeft]"
     )
   },
@@ -1522,7 +2761,7 @@ server.tool(
   "scan_text_nodes",
   "Scan all text nodes in the selected Figma node",
   {
-    nodeId: z3.string().optional().describe("Optional node root; cannot be combined with pageId or pageIds"),
+    nodeId: z4.string().optional().describe("Optional node root; cannot be combined with pageId or pageIds"),
     ...pageScopeShape
   },
   async ({ nodeId, pageId, pageIds }) => {
@@ -1591,9 +2830,9 @@ server.tool(
   "scan_nodes_by_types",
   "Scan for child nodes with specific types in the selected Figma node",
   {
-    nodeId: z3.string().optional().describe("Optional node root; cannot be combined with pageId or pageIds"),
+    nodeId: z4.string().optional().describe("Optional node root; cannot be combined with pageId or pageIds"),
     ...pageScopeShape,
-    types: z3.array(z3.string()).min(1).describe("Node types to find, such as COMPONENT or FRAME")
+    types: z4.array(z4.string()).min(1).describe("Node types to find, such as COMPONENT or FRAME")
   },
   async ({ nodeId, pageId, pageIds, types }) => {
     try {
@@ -1788,11 +3027,11 @@ server.tool(
   "set_multiple_text_contents",
   "Set multiple text contents parallelly in a node",
   {
-    nodeId: z3.string().describe("The ID of the node containing the text nodes to replace"),
-    text: z3.array(
-      z3.object({
-        nodeId: z3.string().describe("The ID of the text node"),
-        text: z3.string().describe("The replacement text")
+    nodeId: z4.string().describe("The ID of the node containing the text nodes to replace"),
+    text: z4.array(
+      z4.object({
+        nodeId: z4.string().describe("The ID of the text node"),
+        text: z4.string().describe("The replacement text")
       })
     ).describe("Array of text node IDs and their replacement texts")
   },
@@ -2071,9 +3310,9 @@ server.tool(
   "set_layout_mode",
   "Set the layout mode and wrap behavior of a frame in Figma",
   {
-    nodeId: z3.string().describe("The ID of the frame to modify"),
-    layoutMode: z3.enum(["NONE", "HORIZONTAL", "VERTICAL"]).describe("Layout mode for the frame"),
-    layoutWrap: z3.enum(["NO_WRAP", "WRAP"]).optional().describe("Whether the auto-layout frame wraps its children")
+    nodeId: z4.string().describe("The ID of the frame to modify"),
+    layoutMode: z4.enum(["NONE", "HORIZONTAL", "VERTICAL"]).describe("Layout mode for the frame"),
+    layoutWrap: z4.enum(["NO_WRAP", "WRAP"]).optional().describe("Whether the auto-layout frame wraps its children")
   },
   async ({ nodeId, layoutMode, layoutWrap }) => {
     try {
@@ -2107,11 +3346,11 @@ server.tool(
   "set_padding",
   "Set padding values for an auto-layout frame in Figma",
   {
-    nodeId: z3.string().describe("The ID of the frame to modify"),
-    paddingTop: z3.number().optional().describe("Top padding value"),
-    paddingRight: z3.number().optional().describe("Right padding value"),
-    paddingBottom: z3.number().optional().describe("Bottom padding value"),
-    paddingLeft: z3.number().optional().describe("Left padding value")
+    nodeId: z4.string().describe("The ID of the frame to modify"),
+    paddingTop: z4.number().optional().describe("Top padding value"),
+    paddingRight: z4.number().optional().describe("Right padding value"),
+    paddingBottom: z4.number().optional().describe("Bottom padding value"),
+    paddingLeft: z4.number().optional().describe("Left padding value")
   },
   async ({ nodeId, paddingTop, paddingRight, paddingBottom, paddingLeft }) => {
     try {
@@ -2153,9 +3392,9 @@ server.tool(
   "set_axis_align",
   "Set primary and counter axis alignment for an auto-layout frame in Figma",
   {
-    nodeId: z3.string().describe("The ID of the frame to modify"),
-    primaryAxisAlignItems: z3.enum(["MIN", "MAX", "CENTER", "SPACE_BETWEEN"]).optional().describe("Primary axis alignment (MIN/MAX = left/right in horizontal, top/bottom in vertical). Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
-    counterAxisAlignItems: z3.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment (MIN/MAX = top/bottom in horizontal, left/right in vertical)")
+    nodeId: z4.string().describe("The ID of the frame to modify"),
+    primaryAxisAlignItems: z4.enum(["MIN", "MAX", "CENTER", "SPACE_BETWEEN"]).optional().describe("Primary axis alignment (MIN/MAX = left/right in horizontal, top/bottom in vertical). Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
+    counterAxisAlignItems: z4.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment (MIN/MAX = top/bottom in horizontal, left/right in vertical)")
   },
   async ({ nodeId, primaryAxisAlignItems, counterAxisAlignItems }) => {
     try {
@@ -2193,9 +3432,9 @@ server.tool(
   "set_layout_sizing",
   "Set horizontal and vertical sizing modes for an auto-layout frame in Figma",
   {
-    nodeId: z3.string().describe("The ID of the frame to modify"),
-    layoutSizingHorizontal: z3.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode (HUG for frames/text only, FILL for auto-layout children only)"),
-    layoutSizingVertical: z3.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode (HUG for frames/text only, FILL for auto-layout children only)")
+    nodeId: z4.string().describe("The ID of the frame to modify"),
+    layoutSizingHorizontal: z4.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode (HUG for frames/text only, FILL for auto-layout children only)"),
+    layoutSizingVertical: z4.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode (HUG for frames/text only, FILL for auto-layout children only)")
   },
   async ({ nodeId, layoutSizingHorizontal, layoutSizingVertical }) => {
     try {
@@ -2233,9 +3472,9 @@ server.tool(
   "set_item_spacing",
   "Set distance between children in an auto-layout frame",
   {
-    nodeId: z3.string().describe("The ID of the frame to modify"),
-    itemSpacing: z3.number().optional().describe("Distance between children. Note: This value will be ignored if primaryAxisAlignItems is set to SPACE_BETWEEN."),
-    counterAxisSpacing: z3.number().optional().describe("Distance between wrapped rows/columns. Only works when layoutWrap is set to WRAP.")
+    nodeId: z4.string().describe("The ID of the frame to modify"),
+    itemSpacing: z4.number().optional().describe("Distance between children. Note: This value will be ignored if primaryAxisAlignItems is set to SPACE_BETWEEN."),
+    counterAxisSpacing: z4.number().optional().describe("Distance between wrapped rows/columns. Only works when layoutWrap is set to WRAP.")
   },
   async ({ nodeId, itemSpacing, counterAxisSpacing }) => {
     try {
@@ -2271,7 +3510,7 @@ server.tool(
   "get_reactions",
   "Get Figma Prototyping Reactions from multiple nodes. CRITICAL: The output MUST be processed using the 'reaction_to_connector_strategy' prompt IMMEDIATELY to generate parameters for connector lines via the 'create_connections' tool.",
   {
-    nodeIds: z3.array(z3.string()).describe("Array of node IDs to get reactions from")
+    nodeIds: z4.array(z4.string()).describe("Array of node IDs to get reactions from")
   },
   async ({ nodeIds }) => {
     try {
@@ -2308,7 +3547,7 @@ server.tool(
   "set_default_connector",
   "Set a copied connector node as the default connector",
   {
-    connectorId: z3.string().optional().describe("The ID of the connector node to set as default")
+    connectorId: z4.string().optional().describe("The ID of the connector node to set as default")
   },
   async ({ connectorId }) => {
     try {
@@ -2339,10 +3578,10 @@ server.tool(
   "create_connections",
   "Create connections between nodes using the default connector style",
   {
-    connections: z3.array(z3.object({
-      startNodeId: z3.string().describe("ID of the starting node"),
-      endNodeId: z3.string().describe("ID of the ending node"),
-      text: z3.string().optional().describe("Optional text to display on the connector")
+    connections: z4.array(z4.object({
+      startNodeId: z4.string().describe("ID of the starting node"),
+      endNodeId: z4.string().describe("ID of the ending node"),
+      text: z4.string().optional().describe("Optional text to display on the connector")
     })).describe("Array of node connections to create")
   },
   async ({ connections }) => {
@@ -2384,7 +3623,7 @@ server.tool(
   "set_focus",
   "Focus a node by selecting it and scrolling to it. If the node is on another page, this visibly switches the Figma page.",
   {
-    nodeId: z3.string().describe("The ID of the node to focus on")
+    nodeId: z4.string().describe("The ID of the node to focus on")
   },
   async ({ nodeId }) => {
     try {
@@ -2414,7 +3653,7 @@ server.tool(
   "set_selections",
   "Select multiple nodes from one page and scroll to show them. Nodes from different pages are rejected; another target page is visibly opened when required.",
   {
-    nodeIds: z3.array(z3.string()).describe("Array of node IDs to select")
+    nodeIds: z4.array(z4.string()).describe("Array of node IDs to select")
   },
   async ({ nodeIds }) => {
     try {
@@ -2522,161 +3761,21 @@ This detailed process ensures you correctly interpret the reaction data, prepare
     };
   }
 );
-function connectToFigma(port = 3055) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    logger.info("Already connected to Figma");
-    return;
-  }
-  const wsUrl = serverUrl === "localhost" ? `${WS_URL}:${port}` : WS_URL;
-  logger.info(`Connecting to Figma socket server at ${wsUrl}...`);
-  ws = new WebSocket(wsUrl, {
-    maxPayload: MCP_WEBSOCKET_MAX_PAYLOAD_BYTES,
-    perMessageDeflate: false,
-    handshakeTimeout: 1e4
-  });
-  ws.on("open", () => {
-    logger.info("Connected to Figma socket server");
-    currentChannel = null;
-  });
-  ws.on("message", (data) => {
-    try {
-      const json = JSON.parse(data.toString());
-      logger.debug(`Received relay message ${summarizeMcpMessage(json)}`);
-      if (json.type === "progress_update") {
-        const progressData = json.message?.data;
-        const requestId = json.id || "";
-        if (requestId && pendingRequests.has(requestId) && progressData) {
-          const request = pendingRequests.get(requestId);
-          request.lastActivity = Date.now();
-          clearTimeout(request.timeout);
-          request.timeout = setTimeout(() => {
-            if (pendingRequests.has(requestId)) {
-              logger.error(
-                `Request ${requestId} timed out after extended inactivity`
-              );
-              pendingRequests.delete(requestId);
-              request.reject(new Error("Request to Figma timed out"));
-            }
-          }, 6e4);
-          logger.info(
-            `Progress ${progressData.commandType}: ${progressData.progress}%`
-          );
-          if (progressData.status === "completed" && progressData.progress === 100) {
-            logger.info(
-              `Operation ${progressData.commandType} completed; awaiting final response`
-            );
-          }
-        }
-        return;
-      }
-      const myResponse = json.message;
-      if (myResponse && typeof myResponse === "object" && typeof myResponse.id === "string" && pendingRequests.has(myResponse.id)) {
-        const request = pendingRequests.get(myResponse.id);
-        clearTimeout(request.timeout);
-        if ("error" in myResponse && myResponse.error) {
-          logger.error(`Figma command ${myResponse.id} returned an error`);
-          request.reject(new Error(String(myResponse.error)));
-        } else if ("result" in myResponse) {
-          request.resolve(myResponse.result);
-        } else {
-          request.reject(new Error("Malformed response from Figma relay"));
-        }
-        pendingRequests.delete(myResponse.id);
-      } else {
-        logger.debug(`Ignored relay message ${summarizeMcpMessage(json)}`);
-      }
-    } catch (error) {
-      logger.error(`Error parsing message: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  });
-  ws.on("error", (error) => {
-    logger.error(`Socket error: ${error}`);
-  });
-  ws.on("close", () => {
-    logger.info("Disconnected from Figma socket server");
-    ws = null;
-    for (const [id, request] of pendingRequests.entries()) {
-      clearTimeout(request.timeout);
-      request.reject(new Error("Connection closed"));
-      pendingRequests.delete(id);
-    }
-    logger.info("Attempting to reconnect in 2 seconds...");
-    setTimeout(() => connectToFigma(port), 2e3);
-  });
-}
-async function joinChannel(channelName) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    throw new Error("Not connected to Figma");
-  }
-  try {
-    await sendCommandToFigma("join", { channel: channelName });
-    currentChannel = channelName;
-    logger.info("Joined Figma relay channel");
-  } catch (error) {
-    logger.error(`Failed to join channel: ${error instanceof Error ? error.message : String(error)}`);
-    throw error;
-  }
-}
-function sendCommandToFigma(command, params = {}, timeoutMs = 3e4) {
-  return new Promise((resolve, reject) => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      connectToFigma();
-      reject(new Error("Not connected to Figma. Attempting to connect..."));
-      return;
-    }
-    const requiresChannel = command !== "join";
-    if (requiresChannel && !currentChannel) {
-      reject(new Error("Must join a channel before sending commands"));
-      return;
-    }
-    const id = randomUUID();
-    const request = {
-      id,
-      type: command === "join" ? "join" : "message",
-      ...command === "join" ? { channel: params.channel } : { channel: currentChannel },
-      message: {
-        id,
-        command,
-        params: {
-          ...params,
-          commandId: id
-          // Include the command ID in params
-        }
-      }
-    };
-    const timeout = setTimeout(() => {
-      if (pendingRequests.has(id)) {
-        pendingRequests.delete(id);
-        logger.error(`Request ${id} to Figma timed out after ${timeoutMs / 1e3} seconds`);
-        reject(new Error("Request to Figma timed out"));
-      }
-    }, timeoutMs);
-    pendingRequests.set(id, {
-      resolve,
-      reject,
-      timeout,
-      lastActivity: Date.now()
-    });
-    logger.info(`Sending command to Figma: ${command}`);
-    logger.debug(`Request id=${id} command=${command}`);
-    ws.send(JSON.stringify(request));
-  });
-}
 server.tool(
   "set_image_fill",
   "Fill a node with a validated PNG, JPEG, GIF, or WebP image up to 9MB. Remote URLs must resolve only to public HTTP(S) addresses.",
   {
-    nodeId: z3.string().describe("The ID of the node to fill"),
-    imagePath: z3.string().optional().describe(
+    nodeId: z4.string().describe("The ID of the node to fill"),
+    imagePath: z4.string().optional().describe(
       "Absolute path to a local PNG, JPEG, GIF, or WebP image up to 9MB"
     ),
-    imageUrl: z3.string().optional().describe(
+    imageUrl: z4.string().optional().describe(
       "Public HTTP(S) URL for a PNG, JPEG, GIF, or WebP image up to 9MB; local and private network targets are rejected"
     ),
-    imageBase64: z3.string().optional().describe(
+    imageBase64: z4.string().optional().describe(
       "Base64-encoded PNG, JPEG, GIF, or WebP data up to 9MB, with or without a data URI prefix"
     ),
-    scaleMode: z3.enum(["FILL", "FIT", "CROP", "TILE"]).optional().describe("How the image fills the node (default: FILL)")
+    scaleMode: z4.enum(["FILL", "FIT", "CROP", "TILE"]).optional().describe("How the image fills the node (default: FILL)")
   },
   async ({ nodeId, imagePath, imageUrl, imageBase64, scaleMode }) => {
     try {
@@ -2725,8 +3824,8 @@ server.tool(
   "rename_node",
   "Rename a node in Figma",
   {
-    nodeId: z3.string().describe("The ID of the node to rename"),
-    name: z3.string().describe("The new name for the node")
+    nodeId: z4.string().describe("The ID of the node to rename"),
+    name: z4.string().describe("The new name for the node")
   },
   async ({ nodeId, name }) => {
     try {
@@ -2756,11 +3855,11 @@ server.tool(
   "create_section",
   "Create a section in Figma to group related content on the canvas",
   {
-    x: z3.number().describe("X position"),
-    y: z3.number().describe("Y position"),
-    width: z3.number().describe("Width of the section"),
-    height: z3.number().describe("Height of the section"),
-    name: z3.string().optional().describe("Optional name for the section"),
+    x: z4.number().describe("X position"),
+    y: z4.number().describe("Y position"),
+    width: z4.number().describe("Width of the section"),
+    height: z4.number().describe("Height of the section"),
+    name: z4.string().optional().describe("Optional name for the section"),
     pageId: pageIdField.optional().describe(
       "Optional target page ID. Does not change the visible page."
     )
@@ -2800,11 +3899,11 @@ server.tool(
   "set_parent",
   "Move a node into a new parent node (e.g. a section, frame or group). Preserves the node's absolute position unless x/y are provided",
   {
-    nodeId: z3.string().describe("The ID of the node to move"),
-    parentId: z3.string().describe("The ID of the new parent node (must support children, e.g. a section, frame or group)"),
-    x: z3.number().optional().describe("Optional X position relative to the new parent"),
-    y: z3.number().optional().describe("Optional Y position relative to the new parent"),
-    index: z3.number().optional().describe("Optional child index to insert at (default: appended as last child)")
+    nodeId: z4.string().describe("The ID of the node to move"),
+    parentId: z4.string().describe("The ID of the new parent node (must support children, e.g. a section, frame or group)"),
+    x: z4.number().optional().describe("Optional X position relative to the new parent"),
+    y: z4.number().optional().describe("Optional Y position relative to the new parent"),
+    index: z4.number().optional().describe("Optional child index to insert at (default: appended as last child)")
   },
   async ({ nodeId, parentId, x, y, index }) => {
     try {
@@ -2856,7 +3955,7 @@ server.tool(
           }
         };
       }
-      await joinChannel(channel);
+      await managedWorkflow.joinRequestedChannel(channel);
       return {
         content: [
           {
@@ -2878,14 +3977,48 @@ server.tool(
   }
 );
 async function main() {
-  try {
-    connectToFigma();
-  } catch (error) {
-    logger.warn(`Could not connect to Figma initially: ${error instanceof Error ? error.message : String(error)}`);
-    logger.warn("Will try to connect when the first command is sent");
-  }
   const transport = new StdioServerTransport();
-  await server.connect(transport);
+  const cleanup = createIdempotentCleanup(async () => {
+    await figmaConnection.disconnect();
+    await relayManager.dispose();
+  });
+  let shutdownStarted = false;
+  const handleShutdown = () => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    const forcedExit = setTimeout(() => {
+      logger.warn("MCP cleanup timed out; exiting process");
+      process.exit(0);
+    }, 2e3);
+    void cleanup().catch((error) => {
+      logger.warn(
+        `MCP cleanup failed: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }).finally(() => {
+      clearTimeout(forcedExit);
+      process.exit(0);
+    });
+  };
+  transport.onclose = handleShutdown;
+  process.stdin.once("end", handleShutdown);
+  process.once("SIGINT", handleShutdown);
+  process.once("SIGTERM", handleShutdown);
+  await startMcpTransport({
+    bootstrap: () => relayManager.bootstrap(),
+    connectTransport: () => server.connect(transport),
+    reportBootstrap: (result) => {
+      if (result.code === "ready") {
+        logger.info("Managed relay bootstrap completed");
+      } else {
+        logger.warn(`Managed relay bootstrap status: ${result.code}`);
+      }
+    },
+    reportBootstrapError: (error) => {
+      logger.warn(
+        `Managed relay bootstrap failed: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  });
   logger.info("FigmaMCP server running on stdio");
 }
 main().catch((error) => {

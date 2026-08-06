@@ -16,6 +16,42 @@ describe("Figma plugin communication security", () => {
     expect(html).not.toContain("Math.random() * characters.length");
   });
 
+  test("registers one protocol-v2 Figma plugin instead of a legacy join", async () => {
+    const html = await readPluginFile("ui.html");
+    expect(html).toContain('type: "register"');
+    expect(html).toContain('role: "figma-plugin"');
+    expect(html).toContain("protocolVersion: 2");
+    expect(html).toContain("instanceId");
+    expect(html).not.toContain('type: "join",');
+  });
+
+  test("keeps one-shot auto connect and manual button retry semantics", async () => {
+    const html = await readPluginFile("ui.html");
+    const code = await readPluginFile("code.js");
+    expect(code).toContain('figma.ui.postMessage({ type: "auto-connect" })');
+    expect(html).toContain('case "auto-connect":');
+    expect(html).toContain("connectButton.click()");
+    expect(html).not.toContain("setInterval(connectToServer");
+    expect(html).not.toContain("setTimeout(connectToServer");
+  });
+
+  test("ignores callbacks from an obsolete WebSocket generation", async () => {
+    const html = await readPluginFile("ui.html");
+    expect(html).toContain("const socket = new WebSocket(wsUrl)");
+    expect(html).not.toContain("state.socket = new WebSocket(wsUrl)");
+    expect(html.match(/state\.socket !== socket/g)?.length ?? 0).toBeGreaterThanOrEqual(
+      3
+    );
+  });
+
+  test("shows actionable plugin conflict and protocol mismatch states", async () => {
+    const html = await readPluginFile("ui.html");
+    expect(html).toContain('data.code === "plugin_conflict"');
+    expect(html).toContain('data.code === "protocol_mismatch"');
+    expect(html).toContain("하나만");
+    expect(html).toContain("reload");
+  });
+
   test("does not include external analytics endpoints or identifiers", async () => {
     const html = await readPluginFile("ui.html");
     const code = await readPluginFile("code.js");

@@ -3,6 +3,11 @@ import {
   maskChannel,
   MAX_TRANSPORT_PAYLOAD_BYTES,
 } from "./mcp_server/channel-security.js";
+import {
+  parseManagedEnvelope,
+  type ManagedMcpJoin,
+  type PluginRegistration,
+} from "./relay-contract.js";
 
 export { isValidChannelName, maskChannel };
 
@@ -18,12 +23,17 @@ export interface RelayConfig {
   maxPayloadLength: number;
 }
 
-export interface RelayEnvelope {
+export interface LegacyRelayEnvelope {
   type: "join" | "message" | "progress_update";
   channel: string;
   id?: string;
   message?: Record<string, unknown>;
 }
+
+export type RelayEnvelope =
+  | LegacyRelayEnvelope
+  | PluginRegistration
+  | ManagedMcpJoin;
 
 type RelayEnvironment = Record<string, string | undefined>;
 
@@ -84,6 +94,17 @@ export function parseRelayEnvelope(
   }
 
   const type = parsed.type;
+  if (type === "register") {
+    return parseManagedEnvelope(readText(raw)) as
+      | PluginRegistration
+      | ManagedMcpJoin;
+  }
+  if (type === "join" && parsed.role !== undefined) {
+    if (parsed.role !== "mcp") {
+      throw new Error("Unsupported managed relay role.");
+    }
+    return parseManagedEnvelope(readText(raw)) as ManagedMcpJoin;
+  }
   if (type !== "join" && type !== "message" && type !== "progress_update") {
     throw new Error("Unsupported relay message type.");
   }
@@ -133,11 +154,15 @@ export function parseRelayEnvelope(
 }
 
 export function summarizeRelayEnvelope(envelope: RelayEnvelope): string {
-  const message = envelope.message;
+  const message = "message" in envelope ? envelope.message : undefined;
   const command =
     message && typeof message.command === "string" ? message.command : undefined;
   const id =
-    message && typeof message.id === "string" ? message.id : envelope.id;
+    message && typeof message.id === "string"
+      ? message.id
+      : "id" in envelope
+        ? envelope.id
+        : undefined;
   const resultKind = message
     ? "error" in message
       ? "error"
@@ -146,7 +171,7 @@ export function summarizeRelayEnvelope(envelope: RelayEnvelope): string {
         : command
           ? "command"
           : "message"
-    : "join";
+    : envelope.type;
 
   return [
     `type=${envelope.type}`,

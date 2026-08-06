@@ -1,7 +1,10 @@
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
-  entry: ['src/mcp_server/server.ts'],
+  entry: {
+    server: 'src/mcp_server/server.ts',
+    'relay-daemon': 'src/relay-daemon.ts',
+  },
   format: ['cjs', 'esm'],
   dts: true,
   clean: true,
@@ -11,4 +14,4 @@ export default defineConfig({
   minify: false,
   splitting: false,
   bundle: true,
-}); 
+});
