@@ -1,6 +1,9 @@
 ﻿import { describe, expect, test } from "bun:test";
 
+import { fileURLToPath } from "node:url";
+
 const root = new URL("../", import.meta.url);
+const rootPath = fileURLToPath(root);
 
 async function read(path: string): Promise<string> {
   return await Bun.file(new URL(path, root)).text();
@@ -8,6 +11,14 @@ async function read(path: string): Promise<string> {
 
 async function exists(path: string): Promise<boolean> {
   return await Bun.file(new URL(path, root)).exists();
+}
+
+function gitExitCode(args: string[]): number {
+  return Bun.spawnSync(["git", ...args], {
+    cwd: rootPath,
+    stdout: "pipe",
+    stderr: "pipe",
+  }).exitCode;
 }
 
 describe("Lazy Figma MCP project contract", () => {
@@ -50,7 +61,8 @@ describe("Lazy Figma MCP project contract", () => {
   });
 
   test("launches only the checked-out local build", async () => {
-    expect(await exists(".mcp.json")).toBe(false);
+    expect(gitExitCode(["ls-files", "--error-unmatch", ".mcp.json"])).toBe(1);
+    expect(gitExitCode(["check-ignore", "-q", ".mcp.json"])).toBe(0);
     expect(await exists(".mcp.json.example")).toBe(true);
 
     const config = JSON.parse(await read(".mcp.json.example"));

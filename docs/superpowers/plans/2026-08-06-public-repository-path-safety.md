@@ -40,7 +40,8 @@
 Update `tests/project-identity.test.ts` so `launches only the checked-out local build` verifies the example file and local generation boundary:
 
 ```ts
-expect(await exists(".mcp.json")).toBe(false);
+expect(gitExitCode(["ls-files", "--error-unmatch", ".mcp.json"])).toBe(1);
+expect(gitExitCode(["check-ignore", "-q", ".mcp.json"])).toBe(0);
 expect(await exists(".mcp.json.example")).toBe(true);
 
 const config = JSON.parse(await read(".mcp.json.example"));
