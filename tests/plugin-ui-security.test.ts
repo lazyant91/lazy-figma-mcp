@@ -25,14 +25,33 @@ describe("Figma plugin communication security", () => {
     expect(html).not.toContain('type: "join",');
   });
 
-  test("keeps one-shot auto connect and manual button retry semantics", async () => {
+  test("retries automatically until a late relay becomes available", async () => {
     const html = await readPluginFile("ui.html");
     const code = await readPluginFile("code.js");
     expect(code).toContain('figma.ui.postMessage({ type: "auto-connect" })');
     expect(html).toContain('case "auto-connect":');
-    expect(html).toContain("connectButton.click()");
-    expect(html).not.toContain("setInterval(connectToServer");
-    expect(html).not.toContain("setTimeout(connectToServer");
+    expect(html).toContain("startAutoConnection()");
+    expect(html).toContain("AUTO_RECONNECT_BASE_DELAY_MS");
+    expect(html).toContain("AUTO_RECONNECT_MAX_DELAY_MS");
+    expect(html).toContain("scheduleReconnect");
+    expect(html).toContain("setTimeout");
+    expect(html).not.toContain("setInterval");
+  });
+
+  test("keeps one socket attempt and disables retries after manual disconnect", async () => {
+    const html = await readPluginFile("ui.html");
+    expect(html).toContain("state.manualDisconnect");
+    expect(html).toContain("clearReconnectTimer()");
+    expect(html).toContain("if (state.socket)");
+    expect(html).toContain("state.autoReconnectEnabled = false");
+  });
+
+  test("does not retry fatal plugin conflict or protocol mismatch states", async () => {
+    const html = await readPluginFile("ui.html");
+    expect(html).toContain("isFatalConnectionError");
+    expect(html).toContain('data.code === "plugin_conflict"');
+    expect(html).toContain('data.code === "protocol_mismatch"');
+    expect(html).toContain("scheduleReconnect");
   });
 
   test("ignores callbacks from an obsolete WebSocket generation", async () => {

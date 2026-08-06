@@ -370,15 +370,18 @@
 
           <h2>How to Use</h2>
           <ol>
-            <li>Start a Codex task that uses Lazy Figma MCP</li>
             <li>Open the target file and run this development plugin</li>
-            <li>If the automatic connection fails, press Connect to retry</li>
+            <li>Start a Lazy Figma MCP session from your local client</li>
+            <li>The plugin waits for the relay and connects automatically</li>
           </ol>
         </div>
       </div>
     </div>
 
     <script>
+      const AUTO_RECONNECT_BASE_DELAY_MS = 1000;
+      const AUTO_RECONNECT_MAX_DELAY_MS = 5000;
+
       // WebSocket connection state
       const state = {
         connected: false,
@@ -388,6 +391,11 @@
         channel: null,
         instanceId: generatePluginInstanceId(),
         lastErrorMessage: null,
+        reconnectTimer: null,
+        reconnectAttempt: 0,
+        autoReconnectEnabled: true,
+        manualDisconnect: false,
+        fatalConnectionError: false,
       };
 
       // UI Elements
@@ -416,10 +424,9 @@
             ? "Connected to the local MCP server"
             : "Not connected to the local MCP server");
 
-        // The MCP starts the relay. Connect remains a manual retry after a failed auto-connect.
-        if (!isConnected) {
+        if (!isConnected && state.autoReconnectEnabled && !state.manualDisconnect) {
           statusMessage +=
-            "\n\nThe MCP starts the relay automatically. If the first connection failed, press Connect to retry.";
+            "\n\nWaiting for the managed relay. This plugin retries automatically while it remains open.";
         }
 
         connectionStatus.textContent = statusMessage;
@@ -440,6 +447,66 @@
         if (isConnected) {
           updateMcpConfig();
         }
+      }
+
+      function clearReconnectTimer() {
+        if (state.reconnectTimer !== null) {
+          clearTimeout(state.reconnectTimer);
+          state.reconnectTimer = null;
+        }
+      }
+
+      function isFatalConnectionError(code) {
+        return code === "plugin_conflict" || code === "protocol_mismatch";
+      }
+
+      function scheduleReconnect(message) {
+        if (
+          !state.autoReconnectEnabled ||
+          state.manualDisconnect ||
+          state.fatalConnectionError ||
+          state.connected ||
+          state.socket ||
+          state.reconnectTimer !== null
+        ) {
+          return;
+        }
+
+        const delay = Math.min(
+          AUTO_RECONNECT_BASE_DELAY_MS * 2 ** state.reconnectAttempt,
+          AUTO_RECONNECT_MAX_DELAY_MS
+        );
+        state.reconnectAttempt += 1;
+        updateConnectionStatus(
+          false,
+          message || `Waiting for relay. Retrying in ${delay}ms...`
+        );
+        connectionStatus.className = "status info";
+        state.reconnectTimer = setTimeout(() => {
+          state.reconnectTimer = null;
+          if (
+            state.autoReconnectEnabled &&
+            !state.manualDisconnect &&
+            !state.fatalConnectionError &&
+            !state.connected &&
+            !state.socket
+          ) {
+            void connectToServer(state.serverPort);
+          }
+        }, delay);
+      }
+
+      function startAutoConnection() {
+        state.manualDisconnect = false;
+        state.autoReconnectEnabled = true;
+        state.fatalConnectionError = false;
+        state.reconnectAttempt = 0;
+        state.lastErrorMessage = null;
+        clearReconnectTimer();
+        const port = parseInt(portInput.value, 10) || 3055;
+        updateConnectionStatus(false, "Waiting for the managed relay...");
+        connectionStatus.className = "status info";
+        void connectToServer(port);
       }
 
       // Connect to WebSocket server
@@ -487,7 +554,11 @@
 
               if (data.type === "system") {
                 if (data.code === "plugin_registered") {
+                  clearReconnectTimer();
                   state.connected = true;
+                  state.reconnectAttempt = 0;
+                  state.fatalConnectionError = false;
+                  state.lastErrorMessage = null;
                   updateConnectionStatus(
                     true,
                     `Connected to the managed relay on port ${port}`
@@ -504,6 +575,11 @@
                 }
               } else if (data.type === "error") {
                 console.error("Error:", data.message);
+                if (isFatalConnectionError(data.code)) {
+                  state.fatalConnectionError = true;
+                  state.autoReconnectEnabled = false;
+                  clearReconnectTimer();
+                }
                 if (data.code === "plugin_conflict") {
                   state.lastErrorMessage =
                     "Lazy Figma MCP 플러그인은 하나만 실행해 주세요.";
@@ -531,6 +607,7 @@
               false,
               state.lastErrorMessage || "Disconnected from server"
             );
+            scheduleReconnect();
           };
 
           socket.onerror = (error) => {
@@ -538,27 +615,32 @@
             console.error("WebSocket error:", error);
             state.lastErrorMessage = "Connection error";
             updateConnectionStatus(false, state.lastErrorMessage);
-            state.connected = false;
-            state.socket = null;
           };
         } catch (error) {
           console.error("Connection error:", error);
-          updateConnectionStatus(
-            false,
-            `Connection error: ${error.message || "Unknown error"}`
-          );
+          state.connected = false;
+          state.socket = null;
+          state.lastErrorMessage = `Connection error: ${
+            error.message || "Unknown error"
+          }`;
+          updateConnectionStatus(false, state.lastErrorMessage);
+          scheduleReconnect();
         }
       }
 
       // Disconnect from websocket server
       function disconnectFromServer() {
-        if (state.socket) {
-          state.lastErrorMessage = null;
-          state.socket.close();
-          state.socket = null;
-          state.connected = false;
-          updateConnectionStatus(false, "Disconnected from server");
-        }
+        state.manualDisconnect = true;
+        state.autoReconnectEnabled = false;
+        state.fatalConnectionError = false;
+        state.reconnectAttempt = 0;
+        state.lastErrorMessage = null;
+        clearReconnectTimer();
+        const socket = state.socket;
+        state.socket = null;
+        state.connected = false;
+        if (socket) socket.close();
+        updateConnectionStatus(false, "Disconnected by user");
       }
 
       // Handle messages from the WebSocket
@@ -721,15 +803,21 @@
 
       // Replace the separate connect/disconnect button listeners with a single toggle
       connectButton.addEventListener("click", () => {
-        if (state.connected) {
+        if (state.connected || state.socket) {
           updateConnectionStatus(false, "Disconnecting...");
           connectionStatus.className = "status info";
           disconnectFromServer();
         } else {
+          state.manualDisconnect = false;
+          state.autoReconnectEnabled = true;
+          state.fatalConnectionError = false;
+          state.reconnectAttempt = 0;
+          state.lastErrorMessage = null;
+          clearReconnectTimer();
           const port = parseInt(portInput.value, 10) || 3055;
           updateConnectionStatus(false, "Connecting...");
           connectionStatus.className = "status info";
-          connectToServer(port);
+          void connectToServer(port);
         }
       });
 
@@ -810,10 +898,10 @@
             updateConnectionStatus(message.connected, message.message);
             break;
           case "auto-connect":
-            connectButton.click();
+            startAutoConnection();
             break;
           case "auto-disconnect":
-            connectButton.click();
+            disconnectFromServer();
             break;
           case "command-result":
             // Forward the result from plugin code back to WebSocket
