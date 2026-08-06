@@ -34,7 +34,8 @@ function removeAllowedFixtures(path: string, text: string): string {
 const policies = [
   {
     label: "concrete user profile",
-    pattern: /(?:[A-Za-z]:)?\\(?:Users|home)\\[^\\\s"'`<>]+\\/g,
+    pattern:
+      /(?:[A-Za-z]:)?\\(?:Users|home)\\[^\\\s"'`<>]+(?:\\|(?=[\s"'`<>]|$))/g,
   },
   {
     label: "concrete repository checkout",
@@ -44,6 +45,17 @@ const policies = [
 ];
 
 describe("public repository path safety", () => {
+  test("detects a concrete user profile root without a child path", () => {
+    const profileRoot = ["C:", "Users", "example-user"].join("\\");
+    const profilePolicy = policies.find(
+      ({ label }) => label === "concrete user profile",
+    );
+
+    expect(profilePolicy).toBeDefined();
+    profilePolicy!.pattern.lastIndex = 0;
+    expect(profilePolicy!.pattern.test(profileRoot)).toBe(true);
+  });
+
   test("tracked text files do not expose concrete personal paths", async () => {
     const violations: string[] = [];
 
