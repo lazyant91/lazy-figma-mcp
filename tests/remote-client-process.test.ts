@@ -52,7 +52,7 @@ describe("Remote Figma client process", () => {
   test("owns one MCP server from start through explicit end", async () => {
     const port = await reservePort();
     const runtimeDir = await mkdtemp(join(tmpdir(), "remote-figma-client-"));
-    const child = spawn("bun", ["run", "src/remote-client/main.ts"], {
+    const child = spawn("bun", ["run", "dist/remote-figma-client.js"], {
       cwd: root,
       env: {
         ...process.env,
