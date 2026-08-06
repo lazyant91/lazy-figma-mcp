@@ -84,6 +84,8 @@ The plugin indexes lightweight metadata for every page and loads page contents o
 
 When a web ChatGPT session uses Remote instead of a native MCP host, read and follow `skills/remote-figma/SKILL.md` and `skills/remote-figma/TOOL_GUIDE.md` before touching Figma.
 
+**명시적 강제 트리거 (`figma-skill`)**: If the user includes `figma-skill` in a request to read, create, modify, delete, or verify the current Figma document, treat that request itself as permission to start or reuse the Remote Figma session. Do not require a separate `Figma 작업 시작`, `@Remote`, repository path, or additional confirmation. Read both Skill documents first, reuse the active Figma session PID when present, otherwise start the dedicated client, and continue through the requested Figma operation in the same turn.
+
 - Start `dist/remote-figma-client.js` through Remote and retain its PID for the explicit user-owned Figma session.
 - Do not send raw MCP JSON-RPC or run `dist/server.js` directly from the agent workflow.
 - Use the Remote client's `tools` and `describe` actions instead of guessing tool names or searching source code.

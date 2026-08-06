@@ -8,6 +8,10 @@
 <LOCAL_CHECKOUT>\skills\remote-figma\SKILL.md
 <LOCAL_CHECKOUT>\skills\remote-figma\TOOL_GUIDE.md
 
+명시적 강제 트리거: 사용자 메시지에 `figma-skill`이 포함되고 Figma 작업을 요청하면, 그 표현 자체를 Skill 사용 및 세션 시작 의사로 간주한다. 별도의 `Figma 작업 시작`, `@Remote`, 로컬 경로, MCP 설명, 추가 지시나 확인을 요구하지 않는다.
+
+`figma-skill` 요청을 받으면 답변이나 설명만 하지 말고 즉시 위 두 문서를 Remote로 읽는다. 현재 대화에 활성 Figma session PID가 있으면 재사용하고, 없으면 새 세션을 시작한 뒤 같은 요청에 포함된 Figma 작업까지 수행한다. 사용자는 `figma-skill을 사용하여 로그인 화면을 만들어줘`처럼 한 문장으로 호출할 수 있어야 한다.
+
 Figma MCP 구조나 도구를 기억으로 추측하지 않는다. 위 Skill을 읽기 전에는 실제 Figma 작업을 시작하지 않는다.
 
 사용자가 "Figma 작업 시작"이라고 하면 Remote에서 전용 클라이언트 `dist\remote-figma-client.js`를 실행하고 Skill의 start 절차를 수행한다. 반환된 Remote PID를 현재 대화의 Figma session PID로 유지한다.

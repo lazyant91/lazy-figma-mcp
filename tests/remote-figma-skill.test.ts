@@ -149,6 +149,27 @@ describe("Remote Figma agent Skill", () => {
     expect(instructions).toContain("Figma 작업 종료");
   });
 
+  test("treats an explicit figma-skill request as a mandatory zero-preamble trigger", async () => {
+    const instructions = await read(
+      "skills/remote-figma/PROJECT_INSTRUCTIONS.md"
+    );
+    const skill = await read("skills/remote-figma/SKILL.md");
+    const agents = await read("AGENTS.md");
+
+    for (const content of [instructions, skill, agents]) {
+      expect(content).toContain("figma-skill");
+      expect(content).toContain("명시적 강제 트리거");
+    }
+
+    expect(instructions).toContain("별도의 `Figma 작업 시작`");
+    expect(instructions).toContain("`@Remote`");
+    expect(instructions).toContain("추가 지시나 확인");
+    expect(instructions).toContain("활성 Figma session PID가 있으면 재사용");
+    expect(instructions).toContain("없으면 새 세션을 시작");
+    expect(skill).toContain("요청 자체를 세션 시작 의사로 간주");
+    expect(skill).toContain("요청된 Figma 작업까지 이어서 수행");
+  });
+
   test("repository agent rules point Remote work to the dedicated client", async () => {
     const agents = await read("AGENTS.md");
 
