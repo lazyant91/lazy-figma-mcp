@@ -16,6 +16,7 @@
     "start": "bun run dist/server.js",
     "socket": "bun run src/socket.ts",
     "relay:daemon": "bun run dist/relay-daemon.js",
+    "remote:figma": "bun run dist/remote-figma-client.js",
     "setup": "./scripts/setup.sh",
     "build": "tsup",
     "build:watch": "tsup --watch",

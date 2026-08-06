@@ -4,6 +4,7 @@ export default defineConfig({
   entry: {
     server: 'src/mcp_server/server.ts',
     'relay-daemon': 'src/relay-daemon.ts',
+    'remote-figma-client': 'src/remote-client/main.ts',
   },
   format: ['cjs', 'esm'],
   dts: true,
