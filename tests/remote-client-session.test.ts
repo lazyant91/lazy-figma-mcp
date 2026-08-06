@@ -25,6 +25,7 @@ class FakeAdapter implements McpSessionAdapter {
   pid = 4321;
   connectCount = 0;
   closeCount = 0;
+  closeResult = { childClosed: true, serverPid: 4321 };
   calls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
   events: string[] = [];
 
@@ -107,9 +108,10 @@ class FakeAdapter implements McpSessionAdapter {
     );
   }
 
-  async close(): Promise<void> {
+  async close(): Promise<{ childClosed: boolean; serverPid: number | null }> {
     this.closeCount += 1;
     this.pid = null;
+    return this.closeResult;
   }
 }
 
@@ -236,5 +238,20 @@ describe("Remote Figma MCP session", () => {
     expect(await session.end()).toMatchObject({ state: "ended", childClosed: true });
     expect(await session.end()).toMatchObject({ state: "ended", alreadyEnded: true });
     expect(adapter.closeCount).toBe(1);
+  });
+
+  test("reports the adapter's verified child process state", async () => {
+    const root = await mkdtemp(join(tmpdir(), "remote-figma-session-"));
+    tempDirs.push(root);
+    const adapter = new FakeAdapter();
+    adapter.closeResult = { childClosed: false, serverPid: 4321 };
+    const session = new RemoteFigmaSession({ root, adapterFactory: () => adapter });
+
+    await session.start();
+    expect(await session.end()).toMatchObject({
+      state: "ended",
+      childClosed: false,
+      serverPid: 4321,
+    });
   });
 });

@@ -14,12 +14,17 @@ export interface McpToolResult {
   [key: string]: unknown;
 }
 
+export interface McpCloseResult {
+  childClosed: boolean;
+  serverPid: number | null;
+}
+
 export interface McpSessionAdapter {
   readonly pid: number | null;
   connect(): Promise<void>;
   listTools(): Promise<ToolDescriptor[]>;
   callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult>;
-  close(): Promise<void>;
+  close(): Promise<McpCloseResult>;
 }
 
 export interface RemoteFigmaSessionOptions {
@@ -38,6 +43,27 @@ export class RemoteSessionError extends Error {
   }
 }
 
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+async function waitForProcessExit(
+  pid: number,
+  timeoutMs: number
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(pid)) return true;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+  }
+  return !isProcessAlive(pid);
+}
+
 class SdkMcpSessionAdapter implements McpSessionAdapter {
   private readonly transport: StdioClientTransport;
   private readonly client = new Client({
@@ -45,6 +71,7 @@ class SdkMcpSessionAdapter implements McpSessionAdapter {
     version: "1.0.0",
   });
   private closed = false;
+  private closeResult: McpCloseResult | null = null;
 
   constructor(private readonly root: string) {
     const env = Object.fromEntries(
@@ -85,10 +112,34 @@ class SdkMcpSessionAdapter implements McpSessionAdapter {
     })) as McpToolResult;
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
+  async close(): Promise<McpCloseResult> {
+    if (this.closeResult) return this.closeResult;
+
+    const serverPid = this.transport.pid;
     await this.client.close();
+
+    let childClosed =
+      serverPid === null ? true : await waitForProcessExit(serverPid, 1000);
+    if (!childClosed && serverPid !== null) {
+      try {
+        process.kill(serverPid, "SIGTERM");
+      } catch {
+        // The owned child may have exited between the liveness check and signal.
+      }
+      childClosed = await waitForProcessExit(serverPid, 1000);
+    }
+    if (!childClosed && serverPid !== null) {
+      try {
+        process.kill(serverPid, "SIGKILL");
+      } catch {
+        // The owned child may have exited between the liveness check and signal.
+      }
+      childClosed = await waitForProcessExit(serverPid, 1000);
+    }
+
+    this.closed = true;
+    this.closeResult = { childClosed, serverPid };
+    return this.closeResult;
   }
 }
 
@@ -149,6 +200,7 @@ export class RemoteFigmaSession {
   private adapter: McpSessionAdapter | null = null;
   private catalog = new Map<string, ToolDescriptor>();
   private state: "idle" | "active" | "ended" = "idle";
+  private closeResult: McpCloseResult | null = null;
   private queue: Promise<void> = Promise.resolve();
 
   constructor(options: RemoteFigmaSessionOptions) {
@@ -368,22 +420,32 @@ export class RemoteFigmaSession {
   end(): Promise<Record<string, unknown>> {
     return this.enqueue(async () => {
       if (this.state === "ended") {
-        return { state: "ended", alreadyEnded: true, childClosed: true };
+        return {
+          state: "ended",
+          alreadyEnded: true,
+          childClosed: this.closeResult?.childClosed ?? true,
+          serverPid: this.closeResult?.serverPid ?? null,
+        };
       }
       if (this.state === "idle" || !this.adapter) {
         this.state = "ended";
-        return { state: "ended", alreadyEnded: false, childClosed: true };
+        this.closeResult = { childClosed: true, serverPid: null };
+        return {
+          state: "ended",
+          alreadyEnded: false,
+          ...this.closeResult,
+        };
       }
 
       const adapter = this.adapter;
-      await adapter.close();
+      this.closeResult = await adapter.close();
       this.adapter = null;
       this.catalog.clear();
       this.state = "ended";
       return {
         state: "ended",
         alreadyEnded: false,
-        childClosed: adapter.pid === null,
+        ...this.closeResult,
       };
     });
   }

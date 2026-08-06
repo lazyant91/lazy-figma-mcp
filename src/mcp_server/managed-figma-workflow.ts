@@ -196,7 +196,7 @@ export class ManagedFigmaWorkflow {
       return {
         status,
         message:
-          "Figma Desktop에서 대상 파일을 열고 Lazy Figma MCP 플러그인을 실행해 주세요. 최초 자동 연결이 실패했다면 플러그인의 Connect를 눌러 재시도해 주세요.",
+          "Figma Desktop에서 대상 파일을 열고 Lazy Figma MCP 플러그인을 실행해 주세요. 플러그인은 relay에 자동 재연결하므로 같은 세션에서 prepare_figma를 다시 호출해 주세요.",
       };
     }
     if (status === "plugin_busy") {

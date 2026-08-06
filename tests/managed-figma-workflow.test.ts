@@ -99,7 +99,7 @@ describe("managed Figma preparation workflow", () => {
     expect(JSON.stringify(result)).not.toMatch(/channel_|lease_|token_/);
   });
 
-  test("waits briefly for the plugin and gives the exact user responsibility", async () => {
+  test("waits briefly for the plugin and explains automatic reconnection", async () => {
     let now = 0;
     const manager = createReadyManager({
       acquire: async () => ({ status: "plugin_not_connected" as const }),
@@ -121,7 +121,9 @@ describe("managed Figma preparation workflow", () => {
     expect(result).toMatchObject({ status: "plugin_not_connected" });
     expect(result.message).toContain("Figma Desktop");
     expect(result.message).toContain("플러그인");
-    expect(result.message).toContain("Connect");
+    expect(result.message).toContain("자동 재연결");
+    expect(result.message).toContain("prepare_figma");
+    expect(result.message).not.toContain("Connect");
     expect(result.message).not.toContain("채널");
   });
 
