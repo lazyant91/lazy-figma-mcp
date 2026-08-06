@@ -12,6 +12,8 @@ Figma plugin: src/plugin
 Figma manifest: src/plugin/manifest.json
 Built MCP server: dist/server.js
 Built relay daemon: dist/relay-daemon.js
+Built Remote client: dist/remote-figma-client.js
+Remote Figma Skill: skills/remote-figma/SKILL.md
 ```
 
 Build and verify from the repository root:
@@ -33,8 +35,8 @@ bun audit
 Runtime sequence:
 
 1. The user opens the target file and runs the Lazy Figma MCP development plugin in Figma Desktop.
-2. Call `prepare_figma`; it prepares the managed relay, waits for the single plugin, obtains the internal lease, and verifies the document roundtrip.
-3. If the initial automatic plugin connection already failed, ask the user to press `Connect` once and retry.
-4. Read the existing design before modifying it and read changed nodes again for verification.
+2. The plugin retries automatically while waiting for a late managed relay.
+3. Native MCP hosts call `prepare_figma`. Web ChatGPT Remote sessions follow `skills/remote-figma/SKILL.md` and keep one `dist/remote-figma-client.js` process until explicit session end.
+4. Read the existing design before modifying it, create parents before children, and read changed nodes again for verification.
 
 Do not extract or request a relay channel. Keep stdout reserved for MCP protocol traffic, preserve the local-only relay default, and rebuild `dist/server.js` after MCP source changes. Refer to `USAGE.md` for portable setup and troubleshooting.

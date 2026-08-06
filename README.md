@@ -1,6 +1,6 @@
 # Lazy Figma MCP
 
-ChatGPT Desktop, Codex 같은 MCP 클라이언트가 Figma Desktop에서 현재 열린 문서를 읽고 수정할 수 있게 연결하는 로컬 MCP 프로젝트다.
+ChatGPT Desktop, Codex 같은 MCP 호스트와 웹 ChatGPT의 Remote 작업 세션이 Figma Desktop에서 현재 열린 문서를 읽고 수정할 수 있게 연결하는 로컬 MCP 프로젝트다.
 
 상세 설치·운영·문제 해결 절차는 [`USAGE.md`](USAGE.md)를 기준으로 사용한다.
 
@@ -16,6 +16,8 @@ ChatGPT Desktop, Codex 같은 MCP 클라이언트가 Figma Desktop에서 현재 
 - Managed relay: `src/socket.ts`, `src/relay-daemon.ts`
 - Built MCP entry: `dist/server.js`
 - Built relay daemon: `dist/relay-daemon.js`
+- Built Remote client: `dist/remote-figma-client.js`
+- Remote agent Skill: `skills/remote-figma/SKILL.md`
 - Tests: `tests/`
 
 ## 구성
@@ -33,6 +35,8 @@ Open Figma document
 ```
 
 MCP server가 relay 상태를 확인하고 필요할 때 `dist/relay-daemon.js`를 자동 실행한다. 일반적인 디자인 작업에서는 별도의 relay 터미널을 열지 않는다.
+
+웹 ChatGPT가 Remote로 작업할 때는 `dist/remote-figma-client.js`가 MCP client 역할을 맡아 `dist/server.js`를 자식 프로세스로 소유한다. 에이전트는 raw MCP 메시지를 직접 만들지 않고 전용 클라이언트의 `start`, `tools`, `describe`, `call`, `export`, `end` 액션만 사용한다.
 
 ## 빠른 시작
 
@@ -75,7 +79,24 @@ bash scripts/setup.sh
 
 `.mcp.json.example`은 공개 예시이고 실제 `.mcp.json`은 사용자별 로컬 파일이다. 클라이언트별 필드와 Codex TOML 예시는 [`USAGE.md`](USAGE.md)에 있다.
 
-### 3. Figma 개발 플러그인 등록
+### 3. 웹 ChatGPT + Remote 세션
+
+웹 ChatGPT 프로젝트에서는 `skills/remote-figma/SKILL.md`와 `skills/remote-figma/TOOL_GUIDE.md`를 프로젝트 지침에 등록한다. 복사 가능한 지침은 `skills/remote-figma/PROJECT_INSTRUCTIONS.md`에 있다.
+
+사용자가 **Figma 작업 시작**이라고 하면 에이전트가 Remote로 다음 built client를 대화형 프로세스로 실행한다.
+
+```powershell
+cd <repo-root>
+bun run dist/remote-figma-client.js
+```
+
+에이전트는 반환된 Remote PID를 기록하고 `start` 액션을 보낸다. 전용 클라이언트가 MCP 초기화, live `tools` 목록 수집과 `prepare_figma`를 처리한다. 필요한 도구는 `describe`로 정확한 스키마를 확인한 뒤 `call`한다.
+
+한 번 시작한 Figma 세션은 자연어 디자인 요청이 여러 번 이어져도 **같은 PID**로 유지한다. 부모 frame을 만든 뒤 반환 node ID를 자식의 `parentId`로 사용하고, 의존 쓰기는 순차 실행한다. 화면 단위 결과는 구조 재조회 후 전용 `export` 액션으로 `.remote-temp/figma/`에 저장한다.
+
+사용자가 **Figma 작업 종료**라고 하면 같은 PID에 `end`를 보내고 `childClosed: true`와 Remote 프로세스 종료를 확인한다. 요청 하나가 끝날 때마다 서버를 종료하지 않는다.
+
+### 4. Figma 개발 플러그인 등록
 
 Figma Desktop의 `Plugins` → `Development` 메뉴에서 다음 manifest를 등록한다.
 
@@ -85,13 +106,14 @@ Figma Desktop의 `Plugins` → `Development` 메뉴에서 다음 manifest를 등
 
 저장소 상대 경로는 `src/plugin/manifest.json`이며 플러그인 표시명은 **Lazy Figma MCP**다.
 
-### 4. 관리형 연결 준비와 작업
+### 5. 관리형 연결 준비와 작업
 
 1. 사용자가 Figma Desktop에서 대상 파일을 열고 Lazy Figma MCP 플러그인을 실행한다.
-2. 에이전트가 디자인 도구보다 먼저 `prepare_figma`를 호출한다.
-3. MCP가 relay를 확인하고 필요하면 시작한 뒤 단일 플러그인, lease와 문서 왕복을 검증한다.
-4. 최초 자동 연결이 이미 실패한 경우에만 사용자가 `Connect`를 눌러 재시도한다.
+2. 플러그인은 relay가 아직 없으면 대기 상태에서 capped backoff로 자동 재연결한다.
+3. 에이전트 또는 전용 Remote client가 디자인 도구보다 먼저 `prepare_figma`를 호출한다.
+4. MCP가 relay를 확인하고 필요하면 시작한 뒤 단일 플러그인, lease와 문서 왕복을 검증한다.
 5. `prepare_figma`가 `ready`를 반환하면 에이전트가 디자인을 읽고 작업한 뒤 다시 읽어 검증한다.
+6. 수동 `Connect`는 사용자가 직접 Disconnect했거나 자동 재연결이 치명적 오류로 중단된 뒤 명시적으로 다시 연결할 때만 사용한다.
 
 에이전트는 relay 터미널에서 채널명을 읽지 않으며 사용자는 채널을 복사할 필요가 없다. 현재 워크플로는 연결된 Figma 플러그인 하나와 활성 작업 lease 하나를 지원한다.
 

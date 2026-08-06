@@ -12,6 +12,8 @@
 Figma Desktop 개발 플러그인 manifest: src/plugin/manifest.json
 MCP server 실행 파일: dist/server.js
 관리형 relay daemon: dist/relay-daemon.js
+Remote 전용 client: dist/remote-figma-client.js
+Remote agent Skill: skills/remote-figma/SKILL.md
 공개 MCP 설정 예시: .mcp.json.example
 로컬 생성 MCP 설정: .mcp.json
 ```
@@ -32,7 +34,7 @@ bun run build
 cd ..\..
 ```
 
-`bun run security:check`는 의존성 감사, 전체 Bun 테스트와 루트 번들 빌드를 수행한다. 루트 빌드는 `dist/server.js`와 `dist/relay-daemon.js`를 함께 만든다. 단순 재빌드는 저장소 루트에서 `bun run build`를 실행한다.
+`bun run security:check`는 의존성 감사, 전체 Bun 테스트와 루트 번들 빌드를 수행한다. 루트 빌드는 `dist/server.js`, `dist/relay-daemon.js`, `dist/remote-figma-client.js`를 함께 만든다. 단순 재빌드는 저장소 루트에서 `bun run build`를 실행한다.
 
 빌드 후 실행 중인 MCP 프로세스는 이전 번들을 계속 사용할 수 있다. MCP client에서 Lazy Figma MCP를 재시작해야 새 server와 relay daemon이 사용된다.
 
@@ -90,6 +92,81 @@ startup_timeout_ms = 20_000
 
 설정 후 MCP client를 재시작하고 `lazy-figma-mcp` 도구가 보이는지 확인한다.
 
+## 웹 ChatGPT + Remote 전용 세션
+
+웹 ChatGPT의 Remote 환경에서는 일반 MCP host 설정 대신 저장소에 포함된 전용 client와 Skill을 사용한다.
+
+프로젝트 지침 등록:
+
+1. `skills/remote-figma/PROJECT_INSTRUCTIONS.md`를 연다.
+2. `<LOCAL_CHECKOUT>`을 실제 checkout 절대 경로로 바꿔 ChatGPT 프로젝트 지침에 복사한다.
+3. 프로젝트 지침이 `skills/remote-figma/SKILL.md`와 `skills/remote-figma/TOOL_GUIDE.md`를 Remote로 직접 읽도록 유지한다.
+
+사용자가 **Figma 작업 시작**이라고 하면 에이전트는 Remote에서 다음 built client를 대화형 프로세스로 실행한다.
+
+```powershell
+cd <repo-root>
+bun run dist/remote-figma-client.js
+```
+
+전용 client는 한 줄 JSON 명령을 받으며 다음 역할을 내부에서 처리한다.
+
+- `dist/server.js` 자식 프로세스 실행과 종료
+- MCP 초기화
+- live tool catalog 수집
+- 요청 ID와 응답 파싱
+- Figma 쓰기 직렬화
+- 이미지 base64를 파일로 저장
+- 정상 종료 확인
+
+에이전트는 반환된 Remote PID를 Figma session PID로 기록하고 다음 순서로 사용한다.
+
+```text
+start
+→ tools 또는 describe
+→ call을 통한 문서 조회와 디자인 작업
+→ get_node_info/get_nodes_info 구조 검증
+→ 화면 단위면 export
+→ 사용자가 종료할 때 end
+```
+
+세션 시작 명령:
+
+```json
+{"id":"session-start-1","action":"start"}
+```
+
+도구 목록과 스키마 확인:
+
+```json
+{"id":"tools-1","action":"tools"}
+{"id":"describe-1","action":"describe","tools":["get_document_info","create_frame","create_text"]}
+```
+
+일반 도구 호출:
+
+```json
+{"id":"doc-1","action":"call","tool":"get_document_info","arguments":{}}
+```
+
+화면 구조는 부모부터 만든다. `create_frame` 응답의 node ID를 기다린 뒤 그 안에 보이는 텍스트·버튼·카드 요소에 해당 ID를 `parentId`로 전달한다. 의존 쓰기는 동시에 보내지 않는다.
+
+화면 단위 검증은 구조 재조회 후 전용 `export` 액션을 사용한다.
+
+```json
+{"id":"export-1","action":"export","nodeId":"ROOT_FRAME_ID","format":"PNG","scale":0.5,"outputPath":".remote-temp/figma/result.png"}
+```
+
+export 파일을 만들었더라도 이미지 내용을 실제로 열지 못했다면 시각 검토를 수행했다고 표현하지 않는다.
+
+자연어 작업 요청이 여러 번 이어져도 **같은 PID**를 유지한다. 작업 하나가 끝날 때마다 `end`를 보내지 않는다. 사용자가 **Figma 작업 종료**라고 명시할 때만 다음을 보내고 `childClosed: true`와 Remote 프로세스 종료를 확인한다.
+
+```json
+{"id":"session-end-1","action":"end"}
+```
+
+세부 오류 처리, 계층 생성 규칙과 도구 선택표는 `skills/remote-figma/SKILL.md`를 기준으로 한다.
+
 ## Figma Desktop 개발 플러그인 등록
 
 1. Figma Desktop을 연다.
@@ -104,9 +181,10 @@ manifest의 저장소 상대 경로는 `src/plugin/manifest.json`이다. checkou
 
 1. 사용자는 Figma Desktop에서 대상 파일을 연다.
 2. 사용자는 **Lazy Figma MCP** 플러그인을 실행한다.
-3. 플러그인은 실행될 때 relay에 한 번 자동 연결한다. 자동 연결이 실패한 경우에만 사용자가 `Connect`를 눌러 재시도한다.
-4. 에이전트는 디자인 도구보다 먼저 `prepare_figma`를 호출한다.
+3. 플러그인은 relay가 없으면 `Waiting for relay` 상태에서 capped backoff로 자동 재연결한다.
+4. MCP host 또는 Remote 전용 client가 디자인 도구보다 먼저 `prepare_figma`를 호출한다.
 5. `prepare_figma`가 `ready`를 반환하면 에이전트가 기존 디자인을 읽고 작업한 뒤 다시 읽어 검증한다.
+6. 수동 Disconnect를 눌렀거나 `plugin_conflict`·`protocol_mismatch` 같은 치명적 상태가 발생한 경우에만 자동 재연결이 중단된다. 이때 사용자가 문제를 해결한 뒤 Connect로 다시 활성화할 수 있다.
 
 사용자는 채널명을 읽거나 복사할 필요가 없다. 에이전트도 relay 터미널이나 Figma UI에서 채널을 추출하지 않는다. `prepare_figma`가 relay 준비, 단일 플러그인 등록 확인, 내부 lease 획득, 비공개 채널 접속과 `get_document_info` 왕복을 한 번에 검증한다.
 
@@ -151,7 +229,7 @@ Figma Desktop 플러그인
 | 상태 | 의미와 조치 |
 |---|---|
 | `ready` | 문서 왕복까지 성공했다. 디자인 작업을 계속한다. |
-| `plugin_not_connected` | 사용자가 대상 파일을 열고 플러그인을 실행한다. 최초 자동 연결이 실패했다면 `Connect`를 누른다. |
+| `plugin_not_connected` | 사용자가 대상 파일을 열고 플러그인을 실행한다. 플러그인이 열려 있으면 자동 재연결 중이므로 같은 세션에서 `prepare` 또는 `prepare_figma`를 다시 시도한다. Connect를 먼저 요구하지 않는다. |
 | `plugin_busy` | 다른 MCP 작업이 단일 lease를 사용 중이다. 그 작업이 끝난 뒤 다시 시도한다. |
 | `plugin_conflict` | 플러그인이 둘 이상 연결됐다. 하나만 남기고 다시 시도한다. |
 | `legacy_relay_detected` | 이전 수동 `bun socket` relay가 포트에 있다. 아래의 검증된 migration 절차를 따른다. |

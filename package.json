@@ -9,7 +9,9 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "USAGE.md",
+    "skills"
   ],
   "type": "module",
   "scripts": {

@@ -33,8 +33,17 @@ describe("Lazy Figma MCP project contract", () => {
     const rootPackage = JSON.parse(await read("package.json"));
     expect(tsup).toContain("src/mcp_server/server.ts");
     expect(tsup).toContain("src/relay-daemon.ts");
+    expect(tsup).toContain("src/remote-client/main.ts");
+    expect(await exists("src/remote-client/main.ts")).toBe(true);
+    expect(await exists("skills/remote-figma/SKILL.md")).toBe(true);
     expect(rootPackage.scripts["relay:daemon"]).toBe(
       "bun run dist/relay-daemon.js"
+    );
+    expect(rootPackage.scripts["remote:figma"]).toBe(
+      "bun run dist/remote-figma-client.js"
+    );
+    expect(rootPackage.files).toEqual(
+      expect.arrayContaining(["dist", "README.md", "USAGE.md", "skills"])
     );
     expect(rootPackage.scripts["security:audit"]).toContain("src/mcp_server");
   });
@@ -119,6 +128,31 @@ describe("Lazy Figma MCP project contract", () => {
     expect(readme).toContain("# Lazy Figma MCP");
     expect(readme).toContain("USAGE.md");
     expect(await exists("DRAGME.md")).toBe(false);
+  });
+
+  test("documents the Remote-owned Figma session workflow", async () => {
+    const usage = await read("USAGE.md");
+    const readme = await read("README.md");
+    const pluginUi = await read("src/plugin/ui.html");
+
+    for (const content of [usage, readme]) {
+      expect(content).toContain("dist/remote-figma-client.js");
+      expect(content).toContain("skills/remote-figma/SKILL.md");
+      expect(content).toContain("Figma 작업 시작");
+      expect(content).toContain("Figma 작업 종료");
+      expect(content).toContain("같은 PID");
+      expect(content).toContain("tools");
+      expect(content).toContain("describe");
+      expect(content).toContain("parentId");
+      expect(content).toContain("export");
+    }
+
+    expect(usage).toContain("자동 재연결");
+    expect(readme).toContain("자동 재연결");
+    expect(pluginUi).toContain("retries automatically");
+    expect(pluginUi).not.toContain(
+      "If the first connection failed, press Connect to retry."
+    );
   });
 
   test("removes obsolete product names from active runtime files", async () => {
