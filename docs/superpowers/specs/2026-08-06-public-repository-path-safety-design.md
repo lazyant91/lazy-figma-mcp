@@ -84,7 +84,7 @@
 - `tests/public-repository-path-safety.test.ts`를 추가한다.
 - 테스트는 `git ls-files`로 현재 공개 커밋에 포함되는 추적 파일을 열거한다. 따라서 일반 검색에서 빠지기 쉬운 ignored-but-tracked 문서도 검사한다.
 - UTF-8 텍스트 파일을 검사해 구체적인 Windows 사용자 프로필 경로, macOS/Linux 홈 경로와 특정 workspace 기반 저장소 절대 경로를 거부한다.
-- relay runtime 테스트의 `C:\\Users\\tester\\AppData\\Local`처럼 경로 처리 자체를 검증하는 명시적 합성 fixture만 파일과 값 단위 allowlist로 허용한다.
+- relay runtime 테스트처럼 경로 처리 자체를 검증하는 명시적 합성 Windows profile fixture만 파일과 값 단위 allowlist로 허용한다.
 - 안전성 테스트 자체에는 실제 사용자 이름이나 현재 노출 경로를 문자열로 복사하지 않는다. 일반화된 패턴으로 탐지한다.
 - `tests/project-identity.test.ts`와 `tests/supply-chain-security.test.ts`는 `.mcp.json.example`, setup script의 checkout 기반 경로 생성과 UI의 예시 경로를 검증하도록 바꾼다.
 - 문서 계약 테스트 이름과 기대값에서 `fixed personal workflow` 개념을 제거하고 portable managed workflow를 검증한다.

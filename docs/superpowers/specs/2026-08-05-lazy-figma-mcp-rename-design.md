@@ -13,16 +13,16 @@
 
 ```text
 저장소:
-Z:\workspace\lazy-figma-mcp
+<repo-root>
 
 Figma Desktop 개발 플러그인:
-Z:\workspace\lazy-figma-mcp\src\plugin\manifest.json
+<repo-root>\src\plugin\manifest.json
 
 ChatGPT Desktop MCP server:
-Z:\workspace\lazy-figma-mcp\dist\server.js
+<repo-root>\dist\server.js
 
 WebSocket relay:
-cd Z:\workspace\lazy-figma-mcp
+cd <repo-root>
 bun socket
 ```
 
@@ -61,7 +61,7 @@ src/talk_to_figma_mcp -> src/mcp_server
   "mcpServers": {
     "lazy-figma-mcp": {
       "command": "bun",
-      "args": ["run", "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js"]
+      "args": ["run", "<repo-root>\\dist\\server.js"]
     }
   }
 }
@@ -72,8 +72,8 @@ ChatGPT Desktop 안내는 다음 한 가지 방식으로 통일한다.
 ```text
 실행 명령: bun
 인자: run
-인자: Z:\workspace\lazy-figma-mcp\dist\server.js
-작업 디렉터리: Z:\workspace\lazy-figma-mcp
+인자: <repo-root>\dist\server.js
+작업 디렉터리: <repo-root>
 ```
 
 Codex CLI 예시는 현재 설치된 CLI의 도움말을 실제로 확인한 뒤 작성하며, 검증하지 못한 문법은 확정 명령으로 적지 않는다.
@@ -115,7 +115,7 @@ Figma Desktop development plugin (src/plugin)
 최종 작업 SHA에서 다음을 실행한다.
 
 ```powershell
-cd Z:\workspace\lazy-figma-mcp
+cd <repo-root>
 bun install --frozen-lockfile
 bun run security:check
 cd src\mcp_server

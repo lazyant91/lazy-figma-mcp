@@ -39,9 +39,9 @@
 | `src/plugin/ui.html` | protocol-v2 plugin registration, 기존 1회 자동 Connect와 수동 retry, conflict/mismatch UI |
 | `tsup.config.ts`, `package.json` | `server`와 `relay-daemon` ESM/CJS 산출물 및 실행 script |
 | `USAGE.md` | 새 자동 준비 workflow, 오류별 사용자 조치, lifecycle/port 정리 설명 |
-| `C:\Users\lky57\.codex\AGENTS.md` | 전역 trigger와 Figma Desktop 사용자 책임 경계 |
-| `C:\Users\lky57\.codex\skills\lazy-figma-mcp\SKILL.md` | `prepare_figma` 우선 recipe; terminal/Computer Use/channel 복사 제거 |
-| `C:\Users\lky57\.codex\skills\lazy-figma-mcp\agents\openai.yaml` | 전역 Skill 표시명과 기본 prompt 검증 |
+| `<codex-home>\AGENTS.md` | 전역 trigger와 Figma Desktop 사용자 책임 경계 |
+| `<codex-home>\skills\lazy-figma-mcp\SKILL.md` | `prepare_figma` 우선 recipe; terminal/Computer Use/channel 복사 제거 |
+| `<codex-home>\skills\lazy-figma-mcp\agents\openai.yaml` | 전역 Skill 표시명과 기본 prompt 검증 |
 
 ---
 
@@ -902,9 +902,9 @@ git commit -m "feat: register active Figma plugin with relay"
 **Files:**
 
 - Modify: `USAGE.md`
-- Modify outside repo: `C:\Users\lky57\.codex\AGENTS.md`
-- Modify outside repo: `C:\Users\lky57\.codex\skills\lazy-figma-mcp\SKILL.md`
-- Verify/modify outside repo: `C:\Users\lky57\.codex\skills\lazy-figma-mcp\agents\openai.yaml`
+- Modify outside repo: `<codex-home>\AGENTS.md`
+- Modify outside repo: `<codex-home>\skills\lazy-figma-mcp\SKILL.md`
+- Verify/modify outside repo: `<codex-home>\skills\lazy-figma-mcp\agents\openai.yaml`
 
 - [ ] **Step 1: Load the required Skill-authoring instructions before editing the global Skill**
 
@@ -965,7 +965,7 @@ Delete every instruction to run PowerShell health checks, `Start-Process bun soc
 Run the `skill-creator` validator from its installed skill directory against:
 
 ```text
-C:\Users\lky57\.codex\skills\lazy-figma-mcp
+<codex-home>\skills\lazy-figma-mcp
 ```
 
 Expected: `quick_validate.py` exits 0; frontmatter name/description and `agents/openai.yaml` remain valid.
@@ -1076,7 +1076,7 @@ Call `prepare_figma` with no channel input. Confirm it returns `ready` only afte
 git status --short
 git diff --check main...HEAD
 rg -n "controlToken|leaseId|channel" src tests USAGE.md
-rg -n "curl.exe|Start-Process|computer-use|채널.*복사" C:\Users\lky57\.codex\skills\lazy-figma-mcp C:\Users\lky57\.codex\AGENTS.md
+rg -n "curl.exe|Start-Process|computer-use|채널.*복사" <codex-home>\skills\lazy-figma-mcp <codex-home>\AGENTS.md
 ```
 
 Review every match for intentional internal use or forbidden disclosure. Confirm no TODO/TBD placeholders, no unrelated changes, and no plugin manifest/tool-contract drift.

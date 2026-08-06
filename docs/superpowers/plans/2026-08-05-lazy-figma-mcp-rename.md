@@ -4,22 +4,22 @@
 
 **Goal:** Rename the local project identity to Lazy Figma MCP, move the plugin and MCP server sources to role-based folders, document the fixed Windows operating procedure, and regenerate a verified `dist/server.js`.
 
-**Architecture:** Preserve MCP tools and relay behavior while changing only source paths, package/config identities, plugin copy, and documentation. Add repository contract tests so future edits cannot restore the old paths or product names. Keep the local runtime fixed at `Z:\workspace\lazy-figma-mcp`, `src\plugin\manifest.json`, `dist\server.js`, and `bun socket`.
+**Architecture:** Preserve MCP tools and relay behavior while changing only source paths, package/config identities, plugin copy, and documentation. Add repository contract tests so future edits cannot restore the old paths or product names. Keep the local runtime fixed at `<repo-root>`, `src\plugin\manifest.json`, `dist\server.js`, and `bun socket`.
 
 **Tech Stack:** Bun 1.3.14, TypeScript 5.9.3, tsup 8.5.1, bun:test, Figma Plugin API, MCP SDK 1.30.0, WebSocket relay on loopback port 3055.
 
 ## Global Constraints
 
-- Repository: `lazyant91/lazy-figma-mcp`; workspace: `Z:\workspace\lazy-figma-mcp`.
+- Repository: `lazyant91/lazy-figma-mcp`; workspace: `<repo-root>`.
 - Branch: `chore/lazy-figma-mcp-rename`; base SHA: `92b6df05e6d78028930ae942d96c7811e30aaaf8`.
 - Do not commit to `main`; do not push or merge without a later explicit request.
 - Do not use subagents, parallel agents, local Codex CLI, or GitHub Actions.
 - Preserve MCP tool contracts, WebSocket envelopes, relay limits, plugin ID `1485687494525374295`, and `documentAccess: "dynamic-page"`.
 - Rename `src/cursor_mcp_plugin` to `src/plugin` and `src/talk_to_figma_mcp` to `src/mcp_server` with Git history preservation.
 - Final display name: `Lazy Figma MCP`; package/bin/config key: `lazy-figma-mcp`; MCP server name: `LazyFigmaMCP`.
-- Fixed Figma manifest: `Z:\workspace\lazy-figma-mcp\src\plugin\manifest.json`.
-- Fixed desktop MCP entry: `Z:\workspace\lazy-figma-mcp\dist\server.js`.
-- Fixed relay command: run `bun socket` from `Z:\workspace\lazy-figma-mcp`.
+- Fixed Figma manifest: `<repo-root>\src\plugin\manifest.json`.
+- Fixed desktop MCP entry: `<repo-root>\dist\server.js`.
+- Fixed relay command: run `bun socket` from `<repo-root>`.
 - Preserve truthful upstream repository references only when explicitly labeled as upstream/history.
 - Each task follows failing test, minimal implementation, passing test, and commit.
 
@@ -156,7 +156,7 @@ test("launches only the checked-out local build", async () => {
   expect(entry.command).toBe("bun");
   expect(entry.args).toEqual([
     "run",
-    "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js",
+    "<repo-root>\\dist\\server.js",
   ]);
 });
 ```
@@ -185,7 +185,7 @@ Expected: FAIL on old names.
 new McpServer({ name: "LazyFigmaMCP", version: "1.0.0" })
 ```
 
-Set plugin manifest and UI copy to `Lazy Figma MCP`. The UI-generated JSON, `.mcp.json`, setup script, and Smithery config must launch `bun run Z:\workspace\lazy-figma-mcp\dist\server.js` under the key `lazy-figma-mcp`; no remote package execution remains.
+Set plugin manifest and UI copy to `Lazy Figma MCP`. The UI-generated JSON, `.mcp.json`, setup script, and Smithery config must launch `bun run <repo-root>\dist\server.js` under the key `lazy-figma-mcp`; no remote package execution remains.
 
 - [ ] **Step 4: Regenerate root and nested lockfiles**
 
@@ -224,8 +224,8 @@ test("documents the fixed personal workflow", async () => {
   const usage = await read("USAGE.md");
   const readme = await read("README.md");
   for (const marker of [
-    "Z:\\workspace\\lazy-figma-mcp\\src\\plugin\\manifest.json",
-    "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js",
+    "<repo-root>\\src\\plugin\\manifest.json",
+    "<repo-root>\\dist\\server.js",
     "bun socket",
     "join_channel",
   ]) expect(usage).toContain(marker);
@@ -282,8 +282,8 @@ ChatGPT Desktop values:
 ```text
 실행 명령: bun
 인자 1: run
-인자 2: Z:\workspace\lazy-figma-mcp\dist\server.js
-작업 디렉터리: Z:\workspace\lazy-figma-mcp
+인자 2: <repo-root>\dist\server.js
+작업 디렉터리: <repo-root>
 ```
 
 Codex config example:
@@ -291,7 +291,7 @@ Codex config example:
 ```toml
 [mcp_servers.lazy-figma-mcp]
 command = "bun"
-args = ["run", "Z:\\workspace\\lazy-figma-mcp\\dist\\server.js"]
+args = ["run", "<repo-root>\\dist\\server.js"]
 startup_timeout_ms = 20_000
 ```
 
@@ -322,7 +322,7 @@ git commit -m "docs: add lazy figma mcp operating guide"
 
 **Interfaces:**
 - Consumes: final sources, lockfiles, and docs.
-- Produces: verified runtime at `Z:\workspace\lazy-figma-mcp\dist\server.js` and a clean branch.
+- Produces: verified runtime at `<repo-root>\dist\server.js` and a clean branch.
 
 - [ ] **Step 1: Run frozen root and nested installs**
 

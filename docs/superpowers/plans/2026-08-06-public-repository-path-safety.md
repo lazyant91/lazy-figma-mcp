@@ -222,7 +222,7 @@ and its JSON-escaped form:
 "C:\\path\\to\\lazy-figma-mcp\\dist\\server.js"
 ```
 
-State immediately before those examples that users must substitute their own clone path. Preserve the managed relay lifecycle, `prepare_figma`, `get_relay_status`, `shutdown_relay`, 10-minute idle shutdown, stale-state cleanup, and troubleshooting material. Remove any normal-flow instruction to inspect a channel or call `join_channel`.
+State immediately before those examples that users must substitute their own clone path. Preserve the managed relay lifecycle, `prepare_figma`, `get_relay_status`, `shutdown_relay`, the 90-second presence TTL, the 5-second shutdown grace, stale-state cleanup, and troubleshooting material. Remove any normal-flow instruction to inspect a channel or call `join_channel`.
 
 - [ ] **Step 5: Align AGENTS and CLAUDE with repository-relative managed operation**
 

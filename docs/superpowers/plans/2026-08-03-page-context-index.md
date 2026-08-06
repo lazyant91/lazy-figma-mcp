@@ -10,8 +10,8 @@
 
 ## Global Constraints
 
-- 작업 저장소는 `lazyant91/lazy-figma-mcp`, 로컬 작업공간은 `Z:\workspace\lazy-figma-mcp`이다.
-- 구현은 저장소 내부 격리 worktree `Z:\workspace\lazy-figma-mcp\.worktrees\feat-page-context-index`에서 수행한다.
+- 작업 저장소는 `lazyant91/lazy-figma-mcp`, 로컬 작업공간은 `<repo-root>`이다.
+- 구현은 저장소 내부 격리 worktree `<repo-root>\.worktrees\feat-page-context-index`에서 수행한다.
 - 원래 작업공간의 `feature/page-context-index` 브랜치와 커밋 `9fd4002e94eb28584f6c556370391ed0092ff7ff`는 다른 작업으로 간주해 수정·전환·병합하지 않는다.
 - 구현 브랜치는 `feat/page-context-index`를 유지하고 기본 브랜치에 직접 커밋하지 않는다.
 - 시작 기준 SHA는 `ddd90f3a6d454ea0b2fc29f1b084f50fd062b880`이며 승인된 설계 커밋 `eafb24b51fff84a35a0fe024e42fe7d175801a30`과 `docs/superpowers/specs/2026-08-03-page-context-index-design.md`를 기준으로 구현한다.
