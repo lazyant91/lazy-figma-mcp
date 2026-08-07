@@ -2,10 +2,21 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   type ToolDescriptor,
   validateRequiredArguments,
 } from "./protocol";
+import {
+  getMcpCallPolicy,
+  isReadOnlyTool,
+  type McpCallPolicy,
+  type McpCallMode,
+} from "./operation-policy";
+import {
+  REMOTE_OPERATION_META_KEY,
+  normalizeRemoteOperationId,
+} from "../remote-operation";
 
 export interface McpToolResult {
   content?: Array<Record<string, unknown>>;
@@ -19,11 +30,32 @@ export interface McpCloseResult {
   serverPid: number | null;
 }
 
+export interface McpProgress {
+  progress: number;
+  total?: number;
+  message?: string;
+}
+
+export interface McpExecutionOptions {
+  policy: McpCallPolicy;
+  onProgress?: (progress: McpProgress) => void;
+  operationId?: string;
+}
+
+export interface SessionExecutionOptions {
+  onProgress?: (progress: McpProgress) => void;
+  operationId?: string | number;
+}
+
 export interface McpSessionAdapter {
   readonly pid: number | null;
   connect(): Promise<void>;
   listTools(): Promise<ToolDescriptor[]>;
-  callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult>;
+  callTool(
+    name: string,
+    args: Record<string, unknown>,
+    options?: McpExecutionOptions
+  ): Promise<McpToolResult>;
   close(): Promise<McpCloseResult>;
 }
 
@@ -41,6 +73,26 @@ export class RemoteSessionError extends Error {
     super(message);
     this.name = "RemoteSessionError";
   }
+}
+
+function classifyDispatchedFailure(
+  toolName: string,
+  error: unknown
+): RemoteSessionError {
+  if (error instanceof RemoteSessionError) return error;
+  const cause = error instanceof Error ? error.message : String(error);
+  if (isReadOnlyTool(toolName)) {
+    return new RemoteSessionError(
+      "transport_error",
+      `MCP transport failed while waiting for ${toolName}: ${cause}`,
+      { tool: toolName, cause, dispatched: true }
+    );
+  }
+  return new RemoteSessionError(
+    "completion_unknown",
+    `Figma mutation completion is unknown for ${toolName}: ${cause}`,
+    { tool: toolName, cause, dispatched: true }
+  );
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -62,6 +114,25 @@ async function waitForProcessExit(
     await new Promise((resolveWait) => setTimeout(resolveWait, 50));
   }
   return !isProcessAlive(pid);
+}
+
+export function buildMcpToolRequest(
+  name: string,
+  args: Record<string, unknown>,
+  operationId: string | number | undefined
+): {
+  name: string;
+  arguments: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
+} {
+  const normalizedOperationId = normalizeRemoteOperationId(operationId);
+  return {
+    name,
+    arguments: args,
+    ...(normalizedOperationId
+      ? { _meta: { [REMOTE_OPERATION_META_KEY]: normalizedOperationId } }
+      : {}),
+  };
 }
 
 class SdkMcpSessionAdapter implements McpSessionAdapter {
@@ -104,12 +175,31 @@ class SdkMcpSessionAdapter implements McpSessionAdapter {
 
   async callTool(
     name: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    options?: McpExecutionOptions
   ): Promise<McpToolResult> {
-    return (await this.client.callTool({
-      name,
-      arguments: args,
-    })) as McpToolResult;
+    const policy = options?.policy ?? getMcpCallPolicy(name, "tool");
+    return (await this.client.callTool(
+      buildMcpToolRequest(name, args, options?.operationId),
+      undefined,
+      {
+        timeout: policy.timeoutMs,
+        resetTimeoutOnProgress: policy.resetTimeoutOnProgress,
+        ...(policy.maxTotalTimeoutMs !== undefined
+          ? { maxTotalTimeout: policy.maxTotalTimeoutMs }
+          : {}),
+        ...(options?.onProgress
+          ? {
+              onprogress: (progress) =>
+                options.onProgress?.({
+                  progress: progress.progress,
+                  total: progress.total,
+                  message: progress.message,
+                }),
+            }
+          : {}),
+      }
+    )) as McpToolResult;
   }
 
   async close(): Promise<McpCloseResult> {
@@ -171,25 +261,40 @@ function extractNodeIds(texts: string[]): string[] {
 
 export function normalizeToolResult(result: McpToolResult): NormalizedToolResult {
   const content = Array.isArray(result.content) ? result.content : [];
-  const texts = content
+  const originalTexts = content
     .filter((item) => item.type === "text" && typeof item.text === "string")
     .map((item) => item.text as string);
-  const safeContent = content.map((item) => {
-    if (item.type !== "image" || typeof item.data !== "string") return item;
-    return {
-      type: "image",
-      mimeType: item.mimeType,
-      byteLength: Buffer.from(item.data, "base64").byteLength,
-      dataOmitted: true,
-    };
+  const parsedSingleText =
+    originalTexts.length === 1 ? tryParseJson(originalTexts[0]) : undefined;
+  const data = result.structuredContent ?? parsedSingleText;
+  const shouldDropText = (text: string): boolean => {
+    if (data === undefined) return false;
+    const parsed = tryParseJson(text);
+    return parsed !== undefined && isDeepStrictEqual(parsed, data);
+  };
+  const texts = originalTexts.filter((text) => !shouldDropText(text));
+  const safeContent = content.flatMap((item) => {
+    if (item.type === "text" && typeof item.text === "string") {
+      return shouldDropText(item.text) ? [] : [item];
+    }
+    if (item.type === "image" && typeof item.data === "string") {
+      return [
+        {
+          type: "image",
+          mimeType: item.mimeType,
+          byteLength: Buffer.from(item.data, "base64").byteLength,
+          dataOmitted: true,
+        },
+      ];
+    }
+    return [item];
   });
-  const parsedText = texts.length === 1 ? tryParseJson(texts[0]) : undefined;
 
   return {
     isError: result.isError === true,
     text: texts,
-    data: result.structuredContent ?? parsedText,
-    nodeIds: extractNodeIds(texts),
+    data,
+    nodeIds: extractNodeIds(originalTexts),
     content: safeContent,
   };
 }
@@ -244,7 +349,9 @@ export class RemoteFigmaSession {
 
   private async callInternal(
     name: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    executionOptions: SessionExecutionOptions = {},
+    mode: McpCallMode = "tool"
   ): Promise<NormalizedToolResult> {
     const adapter = this.requireActive();
     const tool = this.getTool(name);
@@ -256,7 +363,25 @@ export class RemoteFigmaSession {
         { tool: name, missing }
       );
     }
-    return normalizeToolResult(await adapter.callTool(name, args));
+    let rawResult: McpToolResult;
+    try {
+      rawResult = await adapter.callTool(name, args, {
+        policy: getMcpCallPolicy(name, mode),
+        onProgress: executionOptions.onProgress,
+        operationId: normalizeRemoteOperationId(executionOptions.operationId),
+      });
+    } catch (error) {
+      throw classifyDispatchedFailure(name, error);
+    }
+    const normalized = normalizeToolResult(rawResult);
+    if (normalized.isError) {
+      throw new RemoteSessionError(
+        "tool_error",
+        normalized.text[0] ?? `MCP tool ${name} failed.`,
+        normalized
+      );
+    }
+    return normalized;
   }
 
   start(): Promise<Record<string, unknown>> {
@@ -338,7 +463,8 @@ export class RemoteFigmaSession {
 
   call(
     name: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    executionOptions: SessionExecutionOptions = {}
   ): Promise<NormalizedToolResult> {
     return this.enqueue(async () => {
       if (name === "export_node_as_image") {
@@ -347,16 +473,19 @@ export class RemoteFigmaSession {
           "Use the export action so image base64 is written to a file instead of stdout."
         );
       }
-      return this.callInternal(name, args);
+      return this.callInternal(name, args, executionOptions);
     });
   }
 
-  exportNode(options: {
-    nodeId: string;
-    format?: "PNG" | "JPG" | "SVG" | "PDF";
-    scale?: number;
-    outputPath?: string;
-  }): Promise<Record<string, unknown>> {
+  exportNode(
+    options: {
+      nodeId: string;
+      format?: "PNG" | "JPG" | "SVG" | "PDF";
+      scale?: number;
+      outputPath?: string;
+    },
+    executionOptions: SessionExecutionOptions = {}
+  ): Promise<Record<string, unknown>> {
     return this.enqueue(async () => {
       this.requireActive();
       this.getTool("export_node_as_image");
@@ -382,11 +511,32 @@ export class RemoteFigmaSession {
       }
 
       const adapter = this.requireActive();
-      const result = await adapter.callTool("export_node_as_image", {
-        nodeId: options.nodeId,
-        format,
-        scale,
-      });
+      let result: McpToolResult;
+      try {
+        result = await adapter.callTool(
+          "export_node_as_image",
+          {
+            nodeId: options.nodeId,
+            format,
+            scale,
+          },
+          {
+            policy: getMcpCallPolicy("export_node_as_image", "export"),
+            onProgress: executionOptions.onProgress,
+            operationId: normalizeRemoteOperationId(executionOptions.operationId),
+          }
+        );
+      } catch (error) {
+        throw classifyDispatchedFailure("export_node_as_image", error);
+      }
+      const normalized = normalizeToolResult(result);
+      if (normalized.isError) {
+        throw new RemoteSessionError(
+          "tool_error",
+          normalized.text[0] ?? "export_node_as_image failed.",
+          normalized
+        );
+      }
       const image = result.content?.find(
         (item) => item.type === "image" && typeof item.data === "string"
       );

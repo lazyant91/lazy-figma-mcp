@@ -65,11 +65,29 @@ describe("MCP stdio surface", () => {
       expect(
         listed.tools.find((tool) => tool.name === "join_channel")?.inputSchema
       ).toMatchObject({ required: ["channel"] });
+      for (const toolName of ["create_frame", "create_rectangle"]) {
+        expect(
+          listed.tools.find((tool) => tool.name === toolName)?.inputSchema
+        ).toMatchObject({
+          properties: {
+            cornerRadius: expect.objectContaining({ type: "number" }),
+          },
+        });
+      }
 
       const prepared = toolJson(
         await client.callTool({ name: "prepare_figma", arguments: {} })
       );
       expect(prepared).toMatchObject({ status: "plugin_not_connected" });
+
+      const missingNode = await client.callTool({
+        name: "get_node_info",
+        arguments: { nodeId: "1:2" },
+      });
+      expect(missingNode.isError).toBe(true);
+      expect(
+        missingNode.content.find((item) => item.type === "text")?.text
+      ).toContain("Error getting node info");
     } finally {
       const cleanupErrors: unknown[] = [];
       if (connected) {

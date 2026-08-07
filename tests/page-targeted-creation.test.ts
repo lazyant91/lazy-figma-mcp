@@ -20,6 +20,40 @@ function createBasePages() {
 }
 
 describe("page targeted creation", () => {
+  test("applies optional corner radius during frame and rectangle creation", async () => {
+    const { cover, workspace } = createBasePages();
+    const harness = createPluginHarness({
+      pages: [cover, workspace],
+      currentPageId: cover.id,
+    });
+
+    const frame = await harness.call<any>("create_frame", {
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 50,
+      cornerRadius: 12,
+    });
+    const rectangle = await harness.call<any>("create_rectangle", {
+      x: 0,
+      y: 60,
+      width: 100,
+      height: 50,
+      cornerRadius: 0,
+    });
+    const legacy = await harness.call<any>("create_frame", {
+      x: 0,
+      y: 120,
+      width: 100,
+      height: 50,
+    });
+
+    expect(frame.cornerRadius).toBe(12);
+    expect(rectangle.cornerRadius).toBe(0);
+    expect(legacy).toMatchObject({ width: 100, height: 50, parentId: cover.id });
+    expect(legacy.cornerRadius).toBeUndefined();
+  });
+
   test("creates a frame on pageId without switching the current page", async () => {
     const { cover, workspace } = createBasePages();
     const harness = createPluginHarness({

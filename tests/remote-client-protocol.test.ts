@@ -37,6 +37,45 @@ describe("Remote Figma client protocol", () => {
     ).toMatchObject({ id: 2, action: "export", nodeId: "1:2" });
   });
 
+  test("parses event mode, request status, and sequence commands without breaking legacy calls", () => {
+    expect(
+      parseRemoteCommand(
+        '{"id":"x","action":"call","responseMode":"events","tool":"create_frame","arguments":{}}'
+      )
+    ).toMatchObject({ id: "x", action: "call", responseMode: "events" });
+
+    expect(
+      parseRemoteCommand(
+        '{"id":"s","action":"request_status","requestId":"x"}'
+      )
+    ).toMatchObject({ id: "s", action: "request_status", requestId: "x" });
+
+    expect(
+      parseRemoteCommand(
+        '{"id":"q","action":"sequence","steps":[{"id":"card","tool":"create_frame","arguments":{"x":0,"y":0,"width":10,"height":10}}]}'
+      )
+    ).toMatchObject({ id: "q", action: "sequence" });
+
+    expect(
+      parseRemoteCommand(
+        '{"id":"legacy","action":"call","tool":"get_document_info","arguments":{}}'
+      )
+    ).toEqual({
+      id: "legacy",
+      action: "call",
+      tool: "get_document_info",
+      arguments: {},
+    });
+  });
+
+  test("rejects duplicate sequence step ids", () => {
+    expect(() =>
+      parseRemoteCommand(
+        '{"id":"q","action":"sequence","steps":[{"id":"dup","tool":"create_frame","arguments":{}},{"id":"dup","tool":"create_text","arguments":{}}]}'
+      )
+    ).toThrow(RemoteProtocolError);
+  });
+
   test("rejects malformed JSON with a stable error code", () => {
     try {
       parseRemoteCommand("{not-json}");

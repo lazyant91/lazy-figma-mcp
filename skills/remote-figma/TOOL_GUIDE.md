@@ -11,13 +11,15 @@
 3. 기존 스타일·컴포넌트를 재사용할지 확인한다.
 4. 생성할 구조를 부모→자식 트리로 계획한다.
 5. 관련 도구를 `describe`한다.
-6. 쓰기를 한 번에 하나씩 실행한다.
-7. 변경한 노드를 다시 읽고, 화면 단위면 전용 `export` 액션을 사용한다.
+6. 단순 쓰기는 `call`, 같은 논리 그룹의 의존 쓰기는 적당한 크기의 `sequence`로 직렬 실행한다.
+7. 변경한 논리 그룹은 `get_nodes_info`로 batch verification 하고, 화면 단위면 전용 `export` 액션을 사용한다.
 
 ## 전용 클라이언트 액션과 MCP 도구 구분
 
-- `start`, `prepare`, `status`, `tools`, `describe`, `call`, `export`, `end`는 Remote 전용 클라이언트 액션이다.
-- 아래 백틱 이름은 `call` 액션의 `tool` 값으로 쓰는 MCP 도구다.
+- `start`, `prepare`, `status`, `tools`, `describe`, `call`, `sequence`, `request_status`, `export`, `end`는 Remote 전용 클라이언트 액션이다.
+- `sequence`는 MCP 도구가 아니라 Remote 왕복을 줄이는 client 기능이다. step은 Figma에 순차 전달되고 이전 step 결과를 제한된 `$ref`로 참조한다.
+- `request_status`는 이미 접수된 request의 상태만 읽으며 Figma 작업을 재실행하지 않는다.
+- 아래 백틱 이름은 `call` 또는 `sequence.steps[].tool`의 MCP 도구 이름이다.
 - 이미지 저장은 MCP `export_node_as_image`를 일반 호출하지 말고 전용 클라이언트 `export` 액션을 사용한다.
 
 ## 1. 세션과 relay
@@ -124,7 +126,7 @@
 - Auto Layout을 적용할 컨테이너
 - 자식 노드를 포함할 모든 시각 컨테이너
 
-핵심: 응답의 node ID를 자식의 `parentId`로 사용한다. 버튼 라벨, 카드 내용, 검색 placeholder를 루트의 형제로 만들지 않는다.
+핵심: 응답의 node ID를 자식의 `parentId`로 사용한다. 버튼 라벨, 카드 내용, 검색 placeholder를 루트의 형제로 만들지 않는다. live schema에 `cornerRadius`가 있으면 생성 시 이미 알고 있는 동일 반경을 함께 전달해 별도 setter 왕복을 줄인다.
 
 ### `create_text`
 
@@ -199,7 +201,7 @@
 
 - 기존 frame/rectangle의 전체 또는 개별 모서리 반경 변경
 
-`create_frame` live 스키마에 생성 시 반경 옵션이 없을 때 후속 호출한다. 동일 반경을 반복 적용해야 해도 쓰기 순서를 지킨다.
+새 `create_frame`/`create_rectangle`를 만들 때 live 스키마에 `cornerRadius`가 있으면 생성 요청에 함께 넣는다. `set_corner_radius`는 기존 노드 반경 변경, 개별 모서리 설정, 또는 create 스키마가 필요한 옵션을 지원하지 않을 때 사용한다.
 
 ### `set_image_fill`
 
@@ -431,7 +433,7 @@ export 성공은 렌더 파일 생성 증거다. 로컬 파일 내용을 이미�
 : `get_selection` 또는 `read_my_design` → `get_node_info` → 수정 도구 → 재조회
 
 “새 화면을 만들어줘”
-: `get_document_info` → `get_styles`/`get_local_components` → `create_frame` 루트 → 부모별 자식 생성 → layout 도구 → `get_node_info` → 전용 `export` → `set_selections`
+: `get_document_info` → `get_styles`/`get_local_components` → `create_frame` 루트 → 의미 단위 `sequence`로 부모별 자식 생성 → 필요 layout 도구 → `get_nodes_info` batch verification → 전용 `export` → `set_selections`
 
 “카드를 추가해줘”
 : 기존 카드 또는 컨테이너 조회 → `clone_node` 또는 `create_frame` → 반환 ID를 `parentId`로 `create_text` → 재조회

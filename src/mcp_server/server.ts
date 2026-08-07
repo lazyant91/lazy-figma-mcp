@@ -16,7 +16,12 @@ import {
   fetchRemoteImage,
   readLocalImageFile,
 } from "./image-security.js";
-import { FigmaConnection } from "./figma-connection.js";
+import {
+  FigmaConnection,
+  type FigmaCommandOptions,
+  type FigmaCommandProgress,
+} from "./figma-connection.js";
+import { sendMcpProgress } from "./mcp-progress.js";
 import { ManagedFigmaWorkflow } from "./managed-figma-workflow.js";
 import { registerManagedTools } from "./managed-tools.js";
 import {
@@ -24,6 +29,9 @@ import {
   startMcpTransport,
 } from "./mcp-lifecycle.js";
 import { RelayManager } from "./relay-manager.js";
+import { readNodesInfo } from "./node-info-service.js";
+import { toolFailureText } from "./tool-result.js";
+import { RemoteOperationContext } from "./remote-operation-context.js";
 
 // Update the getInstanceOverridesResult interface to match the plugin implementation
 interface getInstanceOverridesResult {
@@ -65,6 +73,17 @@ const server = new McpServer({
   name: "LazyFigmaMCP",
   version: "1.0.0",
 });
+const remoteOperationContext = new RemoteOperationContext();
+
+function registerTool(...args: any[]): unknown {
+  const callbackIndex = args.length - 1;
+  const callback = args[callbackIndex];
+  if (typeof callback !== "function") {
+    throw new Error("MCP tool registration requires a callback.");
+  }
+  args[callbackIndex] = remoteOperationContext.wrapToolCallback(callback);
+  return (server["tool"] as any)(...args);
+}
 
 const configuredRelayPort = Number(
   process.env.LAZY_FIGMA_RELAY_PORT ?? process.env.FIGMA_MCP_PORT ?? "3055"
@@ -86,13 +105,28 @@ registerManagedTools(server as any, managedWorkflow);
 function sendCommandToFigma(
   command: FigmaCommand,
   params: unknown = {},
-  timeoutMs: number = 30000
+  options: FigmaCommandOptions = {}
 ): Promise<unknown> {
-  return figmaConnection.sendCommand(command, params, timeoutMs);
+  const operationId =
+    options.operationId ?? remoteOperationContext.currentOperationId();
+  return figmaConnection.sendCommand(command, params, {
+    ...options,
+    ...(operationId !== undefined ? { operationId } : {}),
+  });
+}
+
+function forwardMcpProgress(extra: any, progress: FigmaCommandProgress): void {
+  void sendMcpProgress(extra, progress).catch((error) => {
+    logger.warn(
+      `Failed to forward Figma progress: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  });
 }
 
 // Document Info Tool
-server.tool(
+registerTool(
   "get_document_info",
   "Get the current page summary and the full Figma page metadata index without loading other page contents",
   documentInfoShape,
@@ -105,21 +139,14 @@ server.tool(
         content: [{ type: "text", text: JSON.stringify(result) }],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error getting document info: ${
+      return toolFailureText(`Error getting document info: ${
               error instanceof Error ? error.message : String(error)
-            }`,
-          },
-        ],
-      };
+            }`);
     }
   }
 );
 
-server.tool(
+registerTool(
   "get_page_info",
   "Load one Figma page internally and return its top-level nodes without changing the visible page",
   pageIdShape,
@@ -130,21 +157,14 @@ server.tool(
         content: [{ type: "text", text: JSON.stringify(result) }],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error getting page info: ${
+      return toolFailureText(`Error getting page info: ${
               error instanceof Error ? error.message : String(error)
-            }`,
-          },
-        ],
-      };
+            }`);
     }
   }
 );
 
-server.tool(
+registerTool(
   "switch_page",
   "Switch the visible Figma Desktop canvas to a specific page. This changes what the user is currently viewing.",
   pageIdShape,
@@ -155,22 +175,15 @@ server.tool(
         content: [{ type: "text", text: JSON.stringify(result) }],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error switching page: ${
+      return toolFailureText(`Error switching page: ${
               error instanceof Error ? error.message : String(error)
-            }`,
-          },
-        ],
-      };
+            }`);
     }
   }
 );
 
 // Selection Tool
-server.tool(
+registerTool(
   "get_selection",
   "Get information about the current selection in Figma",
   {},
@@ -186,21 +199,14 @@ server.tool(
         ]
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error getting selection: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error getting selection: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Read My Design Tool
-server.tool(
+registerTool(
   "read_my_design",
   "Get detailed information about the current selection in Figma, including all node details",
   {},
@@ -216,21 +222,14 @@ server.tool(
         ]
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error getting node info: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error getting node info: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Node Info Tool
-server.tool(
+registerTool(
   "get_node_info",
   "Get detailed information about a specific node in Figma",
   {
@@ -248,15 +247,9 @@ server.tool(
         ]
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error getting node info: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(
+        `Error getting node info: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
   }
 );
@@ -365,7 +358,7 @@ function filterFigmaNode(node: any) {
 }
 
 // Nodes Info Tool
-server.tool(
+registerTool(
   "get_nodes_info",
   "Get detailed information about multiple nodes in Figma",
   {
@@ -373,37 +366,34 @@ server.tool(
   },
   async ({ nodeIds }: any) => {
     try {
-      const results = await Promise.all(
-        nodeIds.map(async (nodeId: any) => {
-          const result = await sendCommandToFigma('get_node_info', { nodeId });
-          return { nodeId, info: result };
-        })
+      const results = await readNodesInfo(
+        {
+          sendCommand: async (command, params) =>
+            await sendCommandToFigma(command, params),
+        },
+        nodeIds
       );
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify(results.map((result) => filterFigmaNode(result.info)))
+            text: JSON.stringify(
+              results.map((result) => filterFigmaNode(result.document))
+            )
           }
         ]
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error getting nodes info: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(
+        `Error getting nodes info: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
   }
 );
 
 
 // Create Rectangle Tool
-server.tool(
+registerTool(
   "create_rectangle",
   "Create a new rectangle in Figma",
   {
@@ -412,6 +402,11 @@ server.tool(
     width: z.number().describe("Width of the rectangle"),
     height: z.number().describe("Height of the rectangle"),
     name: z.string().optional().describe("Optional name for the rectangle"),
+    cornerRadius: z
+      .number()
+      .min(0)
+      .optional()
+      .describe("Optional non-negative corner radius"),
     parentId: z
       .string()
       .optional()
@@ -420,7 +415,7 @@ server.tool(
       "Optional target page ID. parentId takes precedence and must belong to this page when both are provided; does not change the visible page."
     ),
   },
-  async ({ x, y, width, height, name, parentId, pageId }: any) => {
+  async ({ x, y, width, height, name, cornerRadius, parentId, pageId }: any) => {
     try {
       const result = await sendCommandToFigma("create_rectangle", {
         x,
@@ -428,6 +423,7 @@ server.tool(
         width,
         height,
         name: name || "Rectangle",
+        cornerRadius,
         parentId,
         pageId,
       });
@@ -440,21 +436,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating rectangle: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error creating rectangle: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Create Frame Tool
-server.tool(
+registerTool(
   "create_frame",
   "Create a new frame in Figma",
   {
@@ -463,6 +452,11 @@ server.tool(
     width: z.number().describe("Width of the frame"),
     height: z.number().describe("Height of the frame"),
     name: z.string().optional().describe("Optional name for the frame"),
+    cornerRadius: z
+      .number()
+      .min(0)
+      .optional()
+      .describe("Optional non-negative corner radius"),
     parentId: z
       .string()
       .optional()
@@ -523,6 +517,7 @@ server.tool(
     width,
     height,
     name,
+    cornerRadius,
     parentId,
     pageId,
     fillColor,
@@ -547,6 +542,7 @@ server.tool(
         width,
         height,
         name: name || "Frame",
+        cornerRadius,
         parentId,
         pageId,
         fillColor: fillColor || { r: 1, g: 1, b: 1, a: 1 },
@@ -574,21 +570,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating frame: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error creating frame: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Create Text Tool
-server.tool(
+registerTool(
   "create_text",
   "Create a new text element in Figma",
   {
@@ -649,21 +638,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating text: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error creating text: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Set Fill Color Tool
-server.tool(
+registerTool(
   "set_fill_color",
   "Set the fill color of a node in Figma can be TextNode or FrameNode",
   {
@@ -690,21 +672,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting fill color: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting fill color: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Set Stroke Color Tool
-server.tool(
+registerTool(
   "set_stroke_color",
   "Set the stroke color of a node in Figma",
   {
@@ -733,21 +708,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting stroke color: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting stroke color: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Move Node Tool
-server.tool(
+registerTool(
   "move_node",
   "Move a node to a new position in Figma",
   {
@@ -768,21 +736,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error moving node: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error moving node: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Clone Node Tool
-server.tool(
+registerTool(
   "clone_node",
   "Clone an existing node in Figma",
   {
@@ -803,20 +764,13 @@ server.tool(
         ]
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error cloning node: ${error instanceof Error ? error.message : String(error)}`
-          }
-        ]
-      };
+      return toolFailureText(`Error cloning node: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
 
 // Resize Node Tool
-server.tool(
+registerTool(
   "resize_node",
   "Resize a node in Figma",
   {
@@ -841,21 +795,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error resizing node: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error resizing node: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Delete Node Tool
-server.tool(
+registerTool(
   "delete_node",
   "Delete a node from Figma",
   {
@@ -873,21 +820,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error deleting node: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error deleting node: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Delete Multiple Nodes Tool
-server.tool(
+registerTool(
   "delete_multiple_nodes",
   "Delete multiple nodes from Figma at once",
   {
@@ -905,21 +845,14 @@ server.tool(
         ]
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error deleting multiple nodes: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error deleting multiple nodes: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Export Node as Image Tool
-server.tool(
+registerTool(
   "export_node_as_image",
   "Export a node as an image from Figma",
   {
@@ -932,11 +865,15 @@ server.tool(
   },
   async ({ nodeId, format, scale }: any) => {
     try {
-      const result = await sendCommandToFigma("export_node_as_image", {
-        nodeId,
-        format: format || "PNG",
-        scale: scale || 1,
-      });
+      const result = await sendCommandToFigma(
+        "export_node_as_image",
+        {
+          nodeId,
+          format: format || "PNG",
+          scale: scale || 1,
+        },
+        { timeoutMs: 90_000 }
+      );
       const typedResult = result as { imageData: string; mimeType: string };
 
       return {
@@ -949,21 +886,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error exporting node as image: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error exporting node as image: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Set Text Content Tool
-server.tool(
+registerTool(
   "set_text_content",
   "Set the text content of an existing text node in Figma",
   {
@@ -986,21 +916,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting text content: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting text content: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Get Styles Tool
-server.tool(
+registerTool(
   "get_styles",
   "Get all styles from the current Figma document",
   {},
@@ -1016,51 +939,41 @@ server.tool(
         ]
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error getting styles: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error getting styles: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Get Local Components Tool
-server.tool(
+registerTool(
   "get_local_components",
   "Get local components from selected pages. With no page scope, scans all pages for backward compatibility.",
   pageScopeShape,
-  async ({ pageId, pageIds }: any) => {
+  async ({ pageId, pageIds }: any, extra: any) => {
     try {
       assertExclusivePageScope({ pageId, pageIds });
-      const result = await sendCommandToFigma("get_local_components", {
-        pageId,
-        pageIds,
-      });
+      const result = await sendCommandToFigma(
+        "get_local_components",
+        {
+          pageId,
+          pageIds,
+        },
+        { onProgress: (progress) => forwardMcpProgress(extra, progress) }
+      );
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error getting local components: ${
+      return toolFailureText(`Error getting local components: ${
               error instanceof Error ? error.message : String(error)
-            }`,
-          },
-        ],
-      };
+            }`);
     }
   }
 );
 
 // Get Annotations Tool
-server.tool(
+registerTool(
   "get_annotations",
   "Get all annotations in the current document or specific node",
   {
@@ -1082,20 +995,13 @@ server.tool(
         ]
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error getting annotations: ${error instanceof Error ? error.message : String(error)}`
-          }
-        ]
-      };
+      return toolFailureText(`Error getting annotations: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
 
 // Set Annotation Tool
-server.tool(
+registerTool(
   "set_annotation",
   "Create or update an annotation",
   {
@@ -1125,14 +1031,7 @@ server.tool(
         ]
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting annotation: ${error instanceof Error ? error.message : String(error)}`
-          }
-        ]
-      };
+      return toolFailureText(`Error setting annotation: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
@@ -1149,7 +1048,7 @@ interface SetMultipleAnnotationsParams {
 }
 
 // Set Multiple Annotations Tool
-server.tool(
+registerTool(
   "set_multiple_annotations",
   "Set multiple annotations parallelly in a node",
   {
@@ -1170,7 +1069,7 @@ server.tool(
       )
       .describe("Array of annotations to apply"),
   },
-  async ({ nodeId, annotations }: any) => {
+  async ({ nodeId, annotations }: any, extra: any) => {
     try {
       if (!annotations || annotations.length === 0) {
         return {
@@ -1194,10 +1093,11 @@ server.tool(
       const totalToProcess = annotations.length;
 
       // Use the plugin's set_multiple_annotations function with chunking
-      const result = await sendCommandToFigma("set_multiple_annotations", {
-        nodeId,
-        annotations,
-      });
+      const result = await sendCommandToFigma(
+        "set_multiple_annotations",
+        { nodeId, annotations },
+        { onProgress: (progress) => forwardMcpProgress(extra, progress) }
+      );
 
       // Cast the result to a specific type to work with it safely
       interface AnnotationResult {
@@ -1248,21 +1148,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting multiple annotations: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting multiple annotations: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Create Component Instance Tool
-server.tool(
+registerTool(
   "create_component_instance",
   "Create an instance of a component in Figma. For LOCAL components (from get_local_components), use componentId with the id field. For published LIBRARY components, use componentKey with the publishedKey field.",
   {
@@ -1295,21 +1188,14 @@ server.tool(
         ]
       }
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating component instance: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error creating component instance: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Copy Instance Overrides Tool
-server.tool(
+registerTool(
   "get_instance_overrides",
   "Get all override properties from a selected component instance. These overrides can be applied to other instances, which will swap them to match the source component.",
   {
@@ -1333,20 +1219,13 @@ server.tool(
         ]
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error copying instance overrides: ${error instanceof Error ? error.message : String(error)}`
-          }
-        ]
-      };
+      return toolFailureText(`Error copying instance overrides: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
 
 // Set Instance Overrides Tool
-server.tool(
+registerTool(
   "set_instance_overrides",
   "Apply previously copied overrides to selected component instances. Target instances will be swapped to the source component and all copied override properties will be applied.",
   {
@@ -1382,21 +1261,14 @@ server.tool(
         };
       }
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting instance overrides: ${error instanceof Error ? error.message : String(error)}`
-          }
-        ]
-      };
+      return toolFailureText(`Error setting instance overrides: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
 
 
 // Set Corner Radius Tool
-server.tool(
+registerTool(
   "set_corner_radius",
   "Set the corner radius of a node in Figma",
   {
@@ -1427,15 +1299,8 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting corner radius: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting corner radius: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
@@ -1556,7 +1421,7 @@ server.prompt(
 );
 
 // Text Node Scanning Tool
-server.tool(
+registerTool(
   "scan_text_nodes",
   "Scan all text nodes in the selected Figma node",
   {
@@ -1566,7 +1431,7 @@ server.tool(
       .describe("Optional node root; cannot be combined with pageId or pageIds"),
     ...pageScopeShape,
   },
-  async ({ nodeId, pageId, pageIds }: any) => {
+  async ({ nodeId, pageId, pageIds }: any, extra: any) => {
     try {
       assertExclusivePageScope({ pageId, pageIds });
       if (nodeId && (pageId || pageIds)) {
@@ -1582,13 +1447,17 @@ server.tool(
       };
 
       // Use the plugin's scan_text_nodes function with chunking flag
-      const result = await sendCommandToFigma("scan_text_nodes", {
-        nodeId,
-        pageId,
-        pageIds,
-        useChunking: true,
-        chunkSize: 10,
-      });
+      const result = await sendCommandToFigma(
+        "scan_text_nodes",
+        {
+          nodeId,
+          pageId,
+          pageIds,
+          useChunking: true,
+          chunkSize: 10,
+        },
+        { onProgress: (progress) => forwardMcpProgress(extra, progress) }
+      );
 
       // If the result indicates chunking was used, format the response accordingly
       if (result && typeof result === 'object' && 'chunks' in result) {
@@ -1632,21 +1501,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error scanning text nodes: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error scanning text nodes: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Node Type Scanning Tool
-server.tool(
+registerTool(
   "scan_nodes_by_types",
   "Scan for child nodes with specific types in the selected Figma node",
   {
@@ -1660,7 +1522,7 @@ server.tool(
       .min(1)
       .describe("Node types to find, such as COMPONENT or FRAME"),
   },
-  async ({ nodeId, pageId, pageIds, types }: any) => {
+  async ({ nodeId, pageId, pageIds, types }: any, extra: any) => {
     try {
       assertExclusivePageScope({ pageId, pageIds });
       if (nodeId && (pageId || pageIds)) {
@@ -1676,12 +1538,11 @@ server.tool(
       };
 
       // Use the plugin's scan_nodes_by_types function
-      const result = await sendCommandToFigma("scan_nodes_by_types", {
-        nodeId,
-        pageId,
-        pageIds,
-        types,
-      });
+      const result = await sendCommandToFigma(
+        "scan_nodes_by_types",
+        { nodeId, pageId, pageIds, types },
+        { onProgress: (progress) => forwardMcpProgress(extra, progress) }
+      );
 
       // Format the response
       if (result && typeof result === 'object' && 'matchingNodes' in result) {
@@ -1730,15 +1591,8 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error scanning nodes by types: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error scanning nodes by types: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
@@ -1868,7 +1722,7 @@ export_node_as_image(nodeId: "chunk-node-id", format: "PNG", scale: 0.5)
 - **Balance Automation & Control**: Let AI handle repetitive replacements but maintain oversight
 - **Respect Content Relationships**: Keep related content consistent across chunks
 
-Remember that text is never just text—it's a core design element that must work harmoniously with the overall composition. This chunk-based strategy allows you to methodically transform text while maintaining design integrity.`,
+Remember that text is never just text?遊쬽's a core design element that must work harmoniously with the overall composition. This chunk-based strategy allows you to methodically transform text while maintaining design integrity.`,
           },
         },
       ],
@@ -1878,7 +1732,7 @@ Remember that text is never just text—it's a core design element that must wor
 );
 
 // Set Multiple Text Contents Tool
-server.tool(
+registerTool(
   "set_multiple_text_contents",
   "Set multiple text contents parallelly in a node",
   {
@@ -1894,7 +1748,7 @@ server.tool(
       )
       .describe("Array of text node IDs and their replacement texts"),
   },
-  async ({ nodeId, text }: any) => {
+  async ({ nodeId, text }: any, extra: any) => {
     try {
       if (!text || text.length === 0) {
         return {
@@ -1918,10 +1772,11 @@ server.tool(
       const totalToProcess = text.length;
 
       // Use the plugin's set_multiple_text_contents function with chunking
-      const result = await sendCommandToFigma("set_multiple_text_contents", {
-        nodeId,
-        text,
-      });
+      const result = await sendCommandToFigma(
+        "set_multiple_text_contents",
+        { nodeId, text },
+        { onProgress: (progress) => forwardMcpProgress(extra, progress) }
+      );
 
       // Cast the result to a specific type to work with it safely
       interface TextReplaceResult {
@@ -1973,15 +1828,8 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting multiple text contents: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting multiple text contents: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
@@ -2200,7 +2048,7 @@ This strategy enables transferring content and property overrides from a source 
 );
 
 // Set Layout Mode Tool
-server.tool(
+registerTool(
   "set_layout_mode",
   "Set the layout mode and wrap behavior of a frame in Figma",
   {
@@ -2225,20 +2073,13 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting layout mode: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting layout mode: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
 
 // Set Padding Tool
-server.tool(
+registerTool(
   "set_padding",
   "Set padding values for an auto-layout frame in Figma",
   {
@@ -2279,20 +2120,13 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting padding: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting padding: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
 
 // Set Axis Align Tool
-server.tool(
+registerTool(
   "set_axis_align",
   "Set primary and counter axis alignment for an auto-layout frame in Figma",
   {
@@ -2333,20 +2167,13 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting axis alignment: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting axis alignment: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
 
 // Set Layout Sizing Tool
-server.tool(
+registerTool(
   "set_layout_sizing",
   "Set horizontal and vertical sizing modes for an auto-layout frame in Figma",
   {
@@ -2387,20 +2214,13 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting layout sizing: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting layout sizing: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
 
 // Set Item Spacing Tool
-server.tool(
+registerTool(
   "set_item_spacing",
   "Set distance between children in an auto-layout frame",
   {
@@ -2430,28 +2250,25 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting spacing: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting spacing: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
 
 // A tool to get Figma Prototyping Reactions from multiple nodes
-server.tool(
+registerTool(
   "get_reactions",
   "Get Figma Prototyping Reactions from multiple nodes. CRITICAL: The output MUST be processed using the 'reaction_to_connector_strategy' prompt IMMEDIATELY to generate parameters for connector lines via the 'create_connections' tool.",
   {
     nodeIds: z.array(z.string()).describe("Array of node IDs to get reactions from"),
   },
-  async ({ nodeIds }: any) => {
+  async ({ nodeIds }: any, extra: any) => {
     try {
-      const result = await sendCommandToFigma("get_reactions", { nodeIds });
+      const result = await sendCommandToFigma(
+        "get_reactions",
+        { nodeIds },
+        { onProgress: (progress) => forwardMcpProgress(extra, progress) }
+      );
       return {
         content: [
           {
@@ -2469,21 +2286,14 @@ server.tool(
         },
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error getting reactions: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error getting reactions: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Create Connectors Tool
-server.tool(
+registerTool(
   "set_default_connector",
   "Set a copied connector node as the default connector",
   {
@@ -2504,20 +2314,13 @@ server.tool(
         ]
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting default connector: ${error instanceof Error ? error.message : String(error)}`
-          }
-        ]
-      };
+      return toolFailureText(`Error setting default connector: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
 
 // Connect Nodes Tool
-server.tool(
+registerTool(
   "create_connections",
   "Create connections between nodes using the default connector style",
   {
@@ -2553,20 +2356,13 @@ server.tool(
         ]
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating connections: ${error instanceof Error ? error.message : String(error)}`
-          }
-        ]
-      };
+      return toolFailureText(`Error creating connections: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
 
 // Set Focus Tool
-server.tool(
+registerTool(
   "set_focus",
   "Focus a node by selecting it and scrolling to it. If the node is on another page, this visibly switches the Figma page.",
   {
@@ -2591,20 +2387,13 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting focus: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting focus: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
 
 // Set Selections Tool
-server.tool(
+registerTool(
   "set_selections",
   "Select multiple nodes from one page and scroll to show them. Nodes from different pages are rejected; another target page is visibly opened when required.",
   {
@@ -2631,14 +2420,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting selections: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting selections: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 );
@@ -2984,7 +2766,7 @@ function processFigmaNodeResponse(result: unknown): any {
     }
 
     if ("width" in resultObj && "height" in resultObj) {
-      console.debug(`Node dimensions: ${resultObj.width}×${resultObj.height}`);
+      console.debug(`Node dimensions: ${resultObj.width}??{resultObj.height}`);
     }
   }
 
@@ -2992,7 +2774,7 @@ function processFigmaNodeResponse(result: unknown): any {
 }
 
 // Set Image Fill Tool
-server.tool(
+registerTool(
   "set_image_fill",
   "Fill a node with a validated PNG, JPEG, GIF, or WebP image up to 9MB. Remote URLs must resolve only to public HTTP(S) addresses.",
   {
@@ -3062,21 +2844,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting image fill: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting image fill: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Rename Node Tool
-server.tool(
+registerTool(
   "rename_node",
   "Rename a node in Figma",
   {
@@ -3096,21 +2871,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error renaming node: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error renaming node: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Create Section Tool
-server.tool(
+registerTool(
   "create_section",
   "Create a section in Figma to group related content on the canvas",
   {
@@ -3143,21 +2911,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating section: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error creating section: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Set Parent Tool
-server.tool(
+registerTool(
   "set_parent",
   "Move a node into a new parent node (e.g. a section, frame or group). Preserves the node's absolute position unless x/y are provided",
   {
@@ -3196,21 +2957,14 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error setting parent: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error setting parent: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );
 
 // Update the join_channel tool
-server.tool(
+registerTool(
   "join_channel",
   "Join a specific channel to communicate with Figma",
   channelShape,
@@ -3242,15 +2996,8 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error joining channel: ${error instanceof Error ? error.message : String(error)
-              }`,
-          },
-        ],
-      };
+      return toolFailureText(`Error joining channel: ${error instanceof Error ? error.message : String(error)
+              }`);
     }
   }
 );

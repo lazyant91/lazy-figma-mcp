@@ -83,12 +83,35 @@ describe("Remote Figma client process", () => {
         result: { actions: expect.arrayContaining(["start", "describe", "call", "end"]) },
       });
 
-      send(child, { id: "start", action: "start" });
-      const started = await nextResponse(30_000);
+      send(child, { id: "start", action: "start", responseMode: "events" });
+      expect(await nextResponse()).toMatchObject({
+        id: "start",
+        ok: true,
+        action: "start",
+        event: "accepted",
+        state: "queued",
+      });
+      send(child, { id: "start-check", action: "request_status", requestId: "start" });
+
+      let startStatus: any;
+      let started: any;
+      for (let index = 0; index < 4 && (!startStatus || !started); index += 1) {
+        const response = await nextResponse(30_000);
+        if (response.id === "start-check") startStatus = response;
+        if (response.id === "start" && response.event === "completed") started = response;
+      }
+      expect(startStatus).toMatchObject({
+        id: "start-check",
+        ok: true,
+        event: "status",
+        result: { requestId: "start", state: "running" },
+      });
       expect(started).toMatchObject({
         id: "start",
         ok: true,
         action: "start",
+        event: "completed",
+        state: "succeeded",
         result: {
           state: "active",
           toolCount: expect.any(Number),

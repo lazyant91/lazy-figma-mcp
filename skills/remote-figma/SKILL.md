@@ -20,7 +20,7 @@ description: Remote에서 전용 클라이언트를 통해 Lazy Figma MCP 세션
   → 현재 열린 Figma 문서
 ```
 
-전용 클라이언트가 MCP 초기화, `tools/list`, 요청 ID, 응답 파싱, 쓰기 직렬화, 이미지 base64 제거, 서버 종료를 담당한다. 에이전트는 이 문서에 정의된 `start`, `tools`, `describe`, `call`, `export`, `end` 액션만 사용한다.
+전용 클라이언트가 MCP 초기화, `tools/list`, 요청 ID, 응답 파싱, 쓰기 직렬화, 중복 실행 방지, 이미지 base64 제거, 서버 종료를 담당한다. 에이전트는 이 문서에 정의된 `start`, `prepare`, `status`, `tools`, `describe`, `call`, `sequence`, `request_status`, `export`, `end` 액션만 사용한다.
 
 ## 발동 조건
 
@@ -44,13 +44,15 @@ description: Remote에서 전용 클라이언트를 통해 Lazy Figma MCP 세션
 1. `dist\remote-figma-client.js`만 Remote로 실행한다. MCP 서버를 직접 실행하거나 raw MCP JSON-RPC를 작성하지 않는다.
 2. 도구 이름을 추측하지 않는다. 세션 시작 때 확보된 live catalog를 `tools`와 `describe`로 조회한다.
 3. 소스 코드 검색으로 도구를 찾지 않는다. `server.ts`, 빌드 파일, `node_modules` 검색은 도구 발견 절차가 아니다.
-4. 모든 쓰기 호출은 한 번에 하나씩 보내고 응답을 받은 뒤 다음 호출을 보낸다. 전용 클라이언트도 내부적으로 직렬화하지만 에이전트 역시 의존 순서를 지킨다.
-5. 시각적으로 포함된 노드는 실제 Figma 트리에서도 포함되도록 부모를 먼저 생성하고 반환된 ID를 자식의 `parentId`로 사용한다.
-6. 기존 노드를 바꾸기 전에 읽는다. 변경한 노드는 다시 읽는다.
-7. 화면 단위 생성이나 큰 시각 변경은 구조 검증과 이미지 export를 모두 수행한다.
-8. 사용자가 `Figma 작업 종료`라고 하기 전까지 같은 Remote PID를 유지한다. 작업 요청 하나가 끝났다는 이유로 `end`를 보내지 않는다.
-9. 실행하지 않은 검증을 실행했다고 말하지 않는다. export 파일을 만들었지만 이미지를 볼 수 없었다면 시각 검토를 수행했다고 말하지 않는다.
-10. relay channel, lease ID, control token을 조회·출력·요청하지 않는다.
+4. `Remote.interact_with_process`는 명령 전달에만 사용한다. 현재 Remote 런타임에서 `wait_for_prompt: false` 후속 호출은 응답 관측이 일관되지 않았다. 안정적인 전달·초기 관측 경로로 `wait_for_prompt: true`와 짧은 `timeout_ms: 200`을 사용한다. 이 timeout은 프롬프트 완료 판정이 아니라 Remote 관측 상한이며 Figma 성공·실패 판정이 아니다.
+5. 실행형 요청은 고유한 logical request ID와 `responseMode:"events"`를 사용한다. `accepted` 이후에는 정확히 같은 request ID의 최종 이벤트를 확인하며 동일 쓰기를 다시 보내지 않는다.
+6. Figma mutation은 순차성을 유지한다. 서로 의존하는 여러 mutation은 적당한 크기의 `sequence`로 묶을 수 있지만 병렬 쓰기로 만들지 않는다.
+7. 시각적으로 포함된 노드는 실제 Figma 트리에서도 포함되도록 부모를 먼저 생성하고 반환된 ID 또는 sequence `$ref`를 자식의 `parentId`로 사용한다.
+8. 기존 노드를 바꾸기 전에 읽는다. 변경한 논리 그룹은 개별 노드마다가 아니라 가능한 경우 `get_nodes_info`로 batch verification 한다.
+9. 화면 단위 생성이나 큰 시각 변경은 구조 검증과 이미지 export를 모두 수행한다.
+10. 사용자가 `Figma 작업 종료`라고 하기 전까지 같은 Remote PID를 유지한다. 작업 요청 하나가 끝났다는 이유로 `end`를 보내지 않는다.
+11. 실행하지 않은 검증을 실행했다고 말하지 않는다. export 파일을 만들었지만 이미지를 볼 수 없었다면 시각 검토를 수행했다고 말하지 않는다.
+12. relay channel, lease ID, control token을 조회·출력·요청하지 않는다.
 
 ## 관련 문서
 
@@ -69,20 +71,50 @@ description: Remote에서 전용 클라이언트를 통해 Lazy Figma MCP 세션
 - `tools`: 도구 이름·설명·필수 필드 목록 조회
 - `describe`: 지정한 도구의 정확한 `inputSchema` 조회
 - `call`: 일반 MCP 도구 호출
+- `sequence`: 여러 MCP 호출을 client 내부에서 순차 실행하고 이전 step 결과를 `$ref`로 참조
+- `request_status`: 기존 request ID의 `queued`, `running`, `succeeded`, `failed`, `completion_unknown` 상태 조회
 - `export`: `export_node_as_image` 결과를 작업공간 파일로 저장
 - `end`: MCP transport와 서버를 정상 종료하고 클라이언트도 종료
 
-클라이언트 응답 형식:
+조회형 관리 명령은 기존 final 응답을 사용할 수 있다. 실행 시간이 있는 `start`, `prepare`, `call`, `sequence`, `export`, `end`는 Remote에서 `responseMode:"events"`를 사용한다.
 
 ```json
-{"id":"요청 ID","ok":true,"action":"액션","result":{}}
+{"id":"create-card-1","action":"call","responseMode":"events","tool":"create_frame","arguments":{"x":0,"y":0,"width":320,"height":180}}
 ```
 
-실패 응답 형식:
+이 경우 같은 ID로 다음 이벤트가 순서대로 올 수 있다.
 
 ```json
-{"id":"요청 ID","ok":false,"action":"액션","error":{"code":"오류 코드","message":"설명","details":{}}}
+{"id":"create-card-1","ok":true,"action":"call","event":"accepted","state":"queued"}
+{"id":"create-card-1","ok":true,"action":"call","event":"running","state":"running"}
+{"id":"create-card-1","ok":true,"action":"call","event":"completed","state":"succeeded","timing":{"queueWaitMs":1,"mcpElapsedMs":80,"totalElapsedMs":81},"result":{}}
 ```
+
+최종 상태는 `succeeded`, `failed`, `completion_unknown` 중 하나다. progress가 있는 작업은 중간에 `event:"progress"`가 추가될 수 있다. `mcpElapsedMs`는 Remote client가 MCP 호출을 관측한 시간이며 Figma plugin 내부 실행 시간과 동일하다고 주장하지 않는다.
+
+## Remote 명령 전달과 응답 관측
+
+장기 실행 client는 명령마다 셸 프롬프트를 돌려주지 않는다. 따라서 `Remote.interact_with_process`의 역할은 **명령 전달**이고, 완료 판정은 정확히 같은 request ID의 JSON 이벤트로 한다.
+
+```text
+Remote.interact_with_process
+pid: <Figma session PID>
+input: <JSON 한 줄>\n
+timeout_ms: 200
+wait_for_prompt: true
+```
+
+실제 acceptance에서 `wait_for_prompt: false` 후속 호출은 입력이 나중에 client 로그에 나타난 경우도 있었지만, 즉시 `read_process_output`으로 응답을 안정적으로 관측하지 못했다. 따라서 현재 Remote 런타임에서는 그 경로를 안정적인 완료 관측 방식으로 사용하지 않고, `wait_for_prompt: true`와 `timeout_ms: 200`을 사용한다. 이 방식은 셸 프롬프트를 작업 완료 신호로 신뢰하기 위한 것이 아니라 **stdin 전달과 초기 출력 관측을 위한 짧은 창**을 확보하기 위한 것이다. 빠른 응답이 약 50~65ms에 나타나도 Remote 도구는 timeout 상한까지 기다릴 수 있으며, 그 시간은 MCP 실행 시간이 아니다.
+
+200ms 안에 최종 이벤트가 보이지 않으면 같은 PID에 `Remote.read_process_output`을 짧게 호출해 새 출력을 읽는다. 출력에서 정확히 같은 request ID를 찾고 최종 상태가 나올 때까지 관측한다.
+
+- Remote timeout 또는 `Response may be incomplete` = Remote 관측 결과일 뿐 MCP/Figma 실패가 아니다.
+- `accepted`를 확인한 요청은 client가 이미 소유한다. 동일 쓰기를 다시 보내지 않는다.
+- 오래 걸리는 요청의 생존 상태가 필요하면 새 관리 ID로 `{"id":"check-1","action":"request_status","requestId":"원래 ID"}`를 보낸다.
+- 같은 logical request를 의도적으로 replay할 때만 정확히 같은 request ID와 같은 payload를 다시 보낸다. client/plugin dedupe가 기존 상태·결과를 재사용한다.
+- 의존 작업은 원래 request ID의 `succeeded`를 확인한 뒤 진행한다. `failed` 또는 `completion_unknown`이면 해당 오류 처리 절차를 따른다.
+
+Remote 관측 시간과 client의 `mcpElapsedMs`를 구분한다. Remote 관측 시간이 짧다는 사실만으로 MCP/Figma 작업이 짧았다고 보고하지 않는다.
 
 ## 1. Figma 작업 시작
 
@@ -108,7 +140,7 @@ timeout_ms: 1000
 초기 출력에서 다음 ready 응답을 확인한다.
 
 ```json
-{"id":null,"ok":true,"action":"ready","result":{"protocolVersion":1,"state":"idle"}}
+{"id":null,"ok":true,"action":"ready","result":{"protocolVersion":2,"state":"idle"}}
 ```
 
 초기 출력에 ready가 아직 없다면 `Remote.read_process_output`으로 같은 PID의 출력을 읽는다. 새 프로세스를 중복 실행하지 않는다.
@@ -118,7 +150,7 @@ timeout_ms: 1000
 `Remote.interact_with_process`로 다음 한 줄을 보낸다.
 
 ```json
-{"id":"session-start-1","action":"start"}
+{"id":"session-start-1","action":"start","responseMode":"events"}
 ```
 
 도구 호출 인수 예시:
@@ -126,12 +158,14 @@ timeout_ms: 1000
 ```text
 Remote.interact_with_process
 pid: <Figma session PID>
-input: {"id":"session-start-1","action":"start"}\n
-timeout_ms: 30000
-wait_for_prompt: false
+input: {"id":"session-start-1","action":"start","responseMode":"events"}\n
+timeout_ms: 200
+wait_for_prompt: true
 ```
 
-`start`가 성공하면 다음을 확인한다.
+명령 전달 후 `accepted`가 확인되면 같은 명령을 다시 보내지 않는다. `Remote.read_process_output`으로 `session-start-1`의 `completed` 이벤트를 확인한다. start가 오래 걸리면 `request_status`로 상태를 읽을 수 있다.
+
+`start`가 `state:"succeeded"`로 완료되면 다음을 확인한다.
 
 - `state`가 `active`
 - `serverPid`가 숫자
@@ -216,7 +250,7 @@ wait_for_prompt: false
 일반 호출 형식:
 
 ```json
-{"id":"call-doc-1","action":"call","tool":"get_document_info","arguments":{}}
+{"id":"call-doc-1","action":"call","responseMode":"events","tool":"get_document_info","arguments":{}}
 ```
 
 `call` 결과에서:
@@ -257,25 +291,35 @@ Dashboard
 
 ## 5. 쓰기 호출 규칙
 
-### 5.1 순차 실행
+### 5.1 순차 실행과 sequence
 
-쓰기 호출은 한 번에 하나씩 보낸다. 각 `Remote.interact_with_process` 응답을 확인한 뒤 다음 호출을 보낸다. 여러 JSON 줄을 한 번에 보내거나 응답 전에 의존 호출을 보내지 않는다.
+쓰기 호출은 한 번에 하나씩 실행되게 한다. 단순한 한 건은 `call`을 사용하고, 같은 논리 그룹의 서로 의존하는 여러 쓰기는 `sequence`로 묶어 Remote 왕복을 줄인다. `sequence` 내부에서도 Figma mutation은 순차 실행된다.
+
+부모 ID처럼 앞 step 결과가 필요한 값은 `$ref`를 사용한다.
+
+```json
+{"id":"build-card-1","action":"sequence","responseMode":"events","steps":[{"id":"card","tool":"create_frame","arguments":{"x":0,"y":0,"width":280,"height":140,"name":"Tasks Card","parentId":"ROOT_FRAME_ID","cornerRadius":16}},{"id":"label","tool":"create_text","arguments":{"x":20,"y":18,"text":"Tasks","name":"Tasks Label","parentId":{"$ref":"card.nodeIds.0"}}}]}
+```
+
+sequence는 transaction이 아니다. 중간 step이 실패하면 앞에서 성공한 mutation은 문서에 남을 수 있으며 `sequence_partial_failure`의 `completedSteps`, `failedStep`, `unstartedSteps`를 기준으로 복구한다. 자동 rollback하지 않는다. 한 화면 전체를 지나치게 큰 sequence 하나로 만들지 말고 card/header/form/actions처럼 의미 단위로 나눈다.
+
+개별 `call`을 사용할 때도 `accepted` 이후에는 `Remote.read_process_output`으로 같은 request ID의 최종 상태를 확인한 뒤 의존 호출을 진행한다. 여러 JSON 줄을 한 번에 보내거나 응답 확인 전 같은 쓰기를 재전송하지 않는다.
 
 올바른 순서:
 
 ```text
-create_frame(Card) 응답 → Card ID 확보
-create_text(parentId=Card ID, Label) 응답
-create_text(parentId=Card ID, Value) 응답
-get_node_info(Card ID) 검증
+create_frame(Card) succeeded → Card ID 확보
+create_text(parentId=Card ID, Label) succeeded
+create_text(parentId=Card ID, Value) succeeded
+논리 그룹 완성 → get_nodes_info batch verification
 ```
 
 잘못된 순서:
 
 ```text
-create_text와 배경 frame을 동시에 전송
+create_text와 배경 frame을 병렬 실행
 부모 ID를 받기 전에 자식 생성
-레이어가 잘못됐다고 같은 텍스트를 다시 생성
+Remote timeout을 Figma 실패로 간주해 같은 텍스트를 다시 생성
 ```
 
 ### 5.2 실제 계층 생성
@@ -309,11 +353,13 @@ create_text와 배경 frame을 동시에 전송
 
 ## 6. 구조 검증
 
-생성 또는 수정 직후 주요 대상마다 `get_node_info` 또는 `get_nodes_info`를 호출한다.
+의존성에 필요한 생성 ID는 해당 write의 `succeeded` 결과에서 즉시 확보한다. 그러나 모든 작은 mutation 직후 `get_node_info`를 반복하지 않는다. 하나의 논리 그룹이 완성되면 주요 노드를 모아 `get_nodes_info`로 **batch verification** 한다.
 
 ```json
-{"id":"verify-card","action":"call","tool":"get_node_info","arguments":{"nodeId":"CARD_ID"}}
+{"id":"verify-form-1","action":"call","responseMode":"events","tool":"get_nodes_info","arguments":{"nodeIds":["CARD_ID","EMAIL_FIELD_ID","PASSWORD_FIELD_ID","LOGIN_BUTTON_ID"]}}
 ```
+
+한 노드만 정밀 확인해야 하거나 subtree `children`이 필요한 경우에는 `get_node_info`를 사용한다. 화면 완료 시 루트와 주요 컨테이너를 다시 batch verification 하고, 중복 역할 노드와 부모·자식 계층을 확인한다.
 
 확인 항목:
 
@@ -332,7 +378,7 @@ create_text와 배경 frame을 동시에 전송
 화면 전체 생성, 복잡한 레이아웃 변경, 레이어 순서가 중요한 변경에는 클라이언트의 `export` 액션을 사용한다. 일반 `call`로 `export_node_as_image`를 호출하지 않는다. base64가 stdout에 출력되지 않도록 전용 액션이 파일로 저장한다.
 
 ```json
-{"id":"export-screen","action":"export","nodeId":"ROOT_FRAME_ID","format":"PNG","scale":0.5,"outputPath":".remote-temp/figma/final-screen.png"}
+{"id":"export-screen","action":"export","responseMode":"events","nodeId":"ROOT_FRAME_ID","format":"PNG","scale":0.5,"outputPath":".remote-temp/figma/final-screen.png"}
 ```
 
 응답에서 다음을 확인한다.
@@ -382,7 +428,7 @@ create_text와 배경 frame을 동시에 전송
 사용자가 `Figma 작업 종료`라고 명시하면 진행 중인 호출을 마친 후 같은 PID에 다음 명령을 보낸다.
 
 ```json
-{"id":"session-end-1","action":"end"}
+{"id":"session-end-1","action":"end","responseMode":"events"}
 ```
 
 응답에서 다음을 확인한다.
@@ -416,6 +462,21 @@ create_text와 배경 frame을 동시에 전송
 
 `invalid_arguments`
 : `details.missing`과 `inputSchema.required`를 확인하고 인수를 고친다. 소스 검색으로 해결하지 않는다.
+
+`transport_error`
+: read 요청이 MCP/transport 단계에서 최종 응답을 받지 못했다. 세션 상태를 확인한 뒤 순수 read라면 새 고유 request ID로 다시 조회할 수 있다. mutation 재시도 규칙으로 일반화하지 않는다.
+
+`completion_unknown`
+: mutation을 이미 전달했지만 적용 여부를 확정하지 못한 상태다. 실패로 단정하거나 새 ID로 같은 mutation을 자동 재시도하지 않는다. 부모·페이지·예상 이름/역할을 `get_node_info`, `get_nodes_info`, 검색 도구 등으로 읽어 실제 적용 여부를 reconcile한 뒤, 미적용이 확인된 경우에만 새 logical request를 만든다.
+
+`request_id_conflict`
+: 같은 request ID를 다른 payload에 재사용했다. 기존 요청을 덮어쓰지 말고 새 logical operation에는 새 ID를 사용한다.
+
+`sequence_partial_failure`
+: `completedSteps`는 이미 적용된 것으로 간주한다. `failedStep`이 `completion_unknown` 가능성을 포함하면 먼저 문서를 reconcile한다. `unstartedSteps`는 실행되지 않았다. sequence 전체를 새 ID로 즉시 다시 보내지 않는다.
+
+`tool_error`
+: MCP/Figma가 명시적으로 tool 실패를 반환했다. 오류 내용을 고친 뒤 필요 시 새 request를 만들며, transport ambiguity와 구분한다.
 
 `use_export_action`
 : 이미지 도구를 일반 `call`로 호출했다. `export` 액션으로 바꾼다.

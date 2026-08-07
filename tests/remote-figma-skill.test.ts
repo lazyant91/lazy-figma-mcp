@@ -24,6 +24,30 @@ describe("Remote Figma agent Skill", () => {
     expect(skill).toContain("TOOL_GUIDE.md");
   });
 
+  test("uses the real promptless Remote process model and safe retry semantics", async () => {
+    const skill = await read("skills/remote-figma/SKILL.md");
+    const guide = await read("skills/remote-figma/TOOL_GUIDE.md");
+
+    expect(skill).toContain("wait_for_prompt: true");
+    expect(skill).toContain("`wait_for_prompt: false` 후속 호출은 응답 관측이 일관되지 않았다");
+    expect(skill).toContain("timeout_ms: 200");
+    expect(skill).toContain("stdin 전달");
+    expect(skill).toContain("Remote timeout");
+    expect(skill).toContain("completion_unknown");
+    expect(skill).toContain('"action":"sequence"');
+    expect(skill).toContain('"action":"request_status"');
+    expect(skill).toContain("동일 쓰기를 다시 보내지 않는다");
+    expect(skill).toContain("정확히 같은 request ID");
+    expect(skill).toContain("batch verification");
+    expect(skill).toContain("mcpElapsedMs");
+    expect(skill).toContain("Remote 관측 시간");
+    expect(skill).not.toMatch(/timeout_ms[^\n]*30000/);
+
+    expect(guide).toContain("sequence");
+    expect(guide).toContain("get_nodes_info");
+    expect(guide).toContain("cornerRadius");
+  });
+
   test("uses live tool discovery and forbids guessing or source search", async () => {
     const skill = await read("skills/remote-figma/SKILL.md");
 

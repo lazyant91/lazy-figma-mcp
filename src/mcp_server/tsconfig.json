@@ -13,6 +13,6 @@
     "experimentalDecorators": false,
     "emitDecoratorMetadata": false
   },
-  "include": ["./**/*.ts", "../relay-contract.ts", "../relay-runtime.ts"],
+  "include": ["./**/*.ts", "../relay-contract.ts", "../relay-runtime.ts", "../remote-operation.ts"],
   "exclude": ["node_modules", "dist"]
 }

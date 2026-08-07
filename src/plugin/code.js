@@ -220,12 +220,24 @@ async function sendProgressUpdate(
   message,
   payload = null
 ) {
+  const hasItemProgress =
+    Number.isFinite(totalItems) &&
+    totalItems > 0 &&
+    Number.isFinite(processedItems) &&
+    processedItems >= 0;
+  const rawPercent = hasItemProgress
+    ? (processedItems / totalItems) * 100
+    : Number.isFinite(progress)
+      ? progress
+      : 0;
+  const progressPercent = Math.max(0, Math.min(100, Math.round(rawPercent)));
   const update = {
     type: "command_progress",
     commandId,
     commandType,
     status,
-    progress,
+    progress: progressPercent,
+    progressPercent,
     totalItems,
     processedItems,
     message,
@@ -247,7 +259,7 @@ async function sendProgressUpdate(
 
   // Send to UI
   figma.ui.postMessage(update);
-  console.log(`Progress update: ${status} - ${progress}% - ${message}`);
+  console.log(`Progress update: ${status} - ${progressPercent}% - ${message}`);
 
   // Yield so the Figma plugin sandbox flushes postMessage to ui.html
   // before the next iteration begins
@@ -258,6 +270,51 @@ async function sendProgressUpdate(
 
 // Show UI
 figma.showUI(__html__, { width: 350, height: 600 });
+
+const MAX_SETTLED_COMMAND_EXECUTIONS = 500;
+const commandExecutions = new Map();
+const settledCommandIds = [];
+
+function rememberSettledCommand(id) {
+  settledCommandIds.push(id);
+  while (settledCommandIds.length > MAX_SETTLED_COMMAND_EXECUTIONS) {
+    const oldestId = settledCommandIds.shift();
+    const oldest = commandExecutions.get(oldestId);
+    if (oldest && oldest.settled) commandExecutions.delete(oldestId);
+  }
+}
+
+function executeCommandOnce(id, command, params) {
+  const signature = JSON.stringify({ command, params: params || {} });
+  const existing = commandExecutions.get(id);
+  if (existing) {
+    if (existing.signature !== signature) {
+      return Promise.reject(
+        new Error(`COMMAND_ID_CONFLICT: ${id} was reused for a different command`)
+      );
+    }
+    return existing.promise;
+  }
+
+  const entry = {
+    signature,
+    settled: false,
+    promise: null,
+  };
+  entry.promise = Promise.resolve().then(() => handleCommand(command, params));
+  commandExecutions.set(id, entry);
+  entry.promise.then(
+    () => {
+      entry.settled = true;
+      rememberSettledCommand(id);
+    },
+    () => {
+      entry.settled = true;
+      rememberSettledCommand(id);
+    }
+  );
+  return entry.promise;
+}
 
 // Plugin commands from UI
 figma.ui.onmessage = async (msg) => {
@@ -274,7 +331,7 @@ figma.ui.onmessage = async (msg) => {
     case "execute-command":
       // Execute commands received from UI (which gets them from WebSocket)
       try {
-        const result = await handleCommand(msg.command, msg.params);
+        const result = await executeCommandOnce(msg.id, msg.command, msg.params);
         figma.ui.postMessage({
           type: "command-result",
           id: msg.id,
@@ -433,7 +490,7 @@ async function handleCommand(command, params) {
       if (!params || !params.nodeIds || !Array.isArray(params.nodeIds)) {
         throw new Error("Missing or invalid nodeIds parameter");
       }
-      return await getReactions(params.nodeIds);  
+      return await getReactions(params);
     case "set_default_connector":
       return await setDefaultConnector(params);
     case "create_connections":
@@ -696,9 +753,9 @@ async function getNodesInfo(nodeIds) {
   }
 }
 
-async function getReactions(nodeIds) {
+async function getReactions(params) {
+  const { nodeIds, commandId = generateCommandId() } = params || {};
   try {
-    const commandId = generateCommandId();
     sendProgressUpdate(
       commandId,
       "get_reactions",
@@ -919,6 +976,7 @@ async function createRectangle(params) {
     name = "Rectangle",
     parentId,
     pageId,
+    cornerRadius,
   } = params || {};
 
   const rect = figma.createRectangle();
@@ -926,6 +984,9 @@ async function createRectangle(params) {
   rect.y = y;
   rect.resize(width, height);
   rect.name = name;
+  if (cornerRadius !== undefined && "cornerRadius" in rect) {
+    rect.cornerRadius = cornerRadius;
+  }
 
   const targetParent = await resolveCreationParent({ parentId, pageId });
   targetParent.appendChild(rect);
@@ -937,6 +998,7 @@ async function createRectangle(params) {
     y: rect.y,
     width: rect.width,
     height: rect.height,
+    ...(cornerRadius !== undefined ? { cornerRadius: rect.cornerRadius } : {}),
     parentId: rect.parent ? rect.parent.id : undefined,
   };
 }
@@ -964,6 +1026,7 @@ async function createFrame(params) {
     layoutSizingHorizontal = "FIXED",
     layoutSizingVertical = "FIXED",
     itemSpacing = 0,
+    cornerRadius,
   } = params || {};
 
   const frame = figma.createFrame();
@@ -1027,6 +1090,9 @@ async function createFrame(params) {
   if (strokeWeight !== undefined) {
     frame.strokeWeight = strokeWeight;
   }
+  if (cornerRadius !== undefined && "cornerRadius" in frame) {
+    frame.cornerRadius = cornerRadius;
+  }
 
   const targetParent = await resolveCreationParent({ parentId, pageId });
   targetParent.appendChild(frame);
@@ -1041,6 +1107,7 @@ async function createFrame(params) {
     fills: frame.fills,
     strokes: frame.strokes,
     strokeWeight: frame.strokeWeight,
+    ...(cornerRadius !== undefined ? { cornerRadius: frame.cornerRadius } : {}),
     layoutMode: frame.layoutMode,
     layoutWrap: frame.layoutWrap,
     parentId: frame.parent ? frame.parent.id : undefined,
@@ -3039,7 +3106,7 @@ async function setAnnotation(params) {
  * @returns {Object} - Object containing found nodes
  */
 async function scanNodesByTypes(params) {
-  const { types = [] } = params || {};
+  const { types = [], commandId = generateCommandId() } = params || {};
 
   if (!types || types.length === 0) {
     throw new Error("No types specified to search for");
@@ -3051,7 +3118,6 @@ async function scanNodesByTypes(params) {
   console.log(`Starting to scan nodes by types from roots: ${rootLabel}`);
 
   const matchingNodes = [];
-  const commandId = generateCommandId();
   sendProgressUpdate(
     commandId,
     "scan_nodes_by_types",
@@ -3175,8 +3241,7 @@ async function setMultipleAnnotations(params) {
 }
 
 async function deleteMultipleNodes(params) {
-  const { nodeIds } = params || {};
-  const commandId = generateCommandId();
+  const { nodeIds, commandId = generateCommandId() } = params || {};
 
   if (!nodeIds || !Array.isArray(nodeIds) || nodeIds.length === 0) {
     const errorMsg = "Missing or invalid nodeIds parameter";
@@ -4187,10 +4252,7 @@ async function createConnections(params) {
     throw new Error('Missing or invalid connections parameter');
   }
   
-  const { connections } = params;
-  
-  // Command ID for progress tracking
-  const commandId = generateCommandId();
+  const { connections, commandId = generateCommandId() } = params;
   sendProgressUpdate(
     commandId,
     "create_connections",

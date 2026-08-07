@@ -93,6 +93,14 @@ describe("Figma plugin communication security", () => {
     expect(html).not.toContain('console.log("Sending progress update to server:"');
   });
 
+  test("forwards progress by its explicit command id and normalized percent", async () => {
+    const html = await readPluginFile("ui.html");
+    expect(html).toContain("const requestId = progressData.commandId;");
+    expect(html).not.toContain("state.activeRequestId || progressData.commandId");
+    expect(html).toContain("progressData.progressPercent");
+    expect(html).not.toContain("const progress = progressData.progress || 0;");
+  });
+
   test("renders relay status as text instead of HTML", async () => {
     const html = await readPluginFile("ui.html");
     expect(html).not.toContain("connectionStatus.innerHTML");

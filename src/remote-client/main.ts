@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { RemoteCommandBroker } from "./broker";
 import {
   RemoteProtocolError,
   formatRemoteResponse,
@@ -8,12 +9,9 @@ import {
   type RemoteCommand,
   type RemoteResponse,
 } from "./protocol";
-import {
-  RemoteFigmaSession,
-  RemoteSessionError,
-} from "./session";
+import { RemoteFigmaSession } from "./session";
 
-const PROTOCOL_VERSION = 1;
+const PROTOCOL_VERSION = 2;
 
 function findRepositoryRoot(start: string): string {
   let current = resolve(start);
@@ -51,7 +49,7 @@ function errorResponse(
   action: string | undefined,
   error: unknown
 ): RemoteResponse {
-  if (error instanceof RemoteProtocolError || error instanceof RemoteSessionError) {
+  if (error instanceof RemoteProtocolError) {
     return {
       id,
       ok: false,
@@ -85,94 +83,18 @@ async function writeResponse(response: RemoteResponse): Promise<void> {
   });
 }
 
-function helpResult() {
-  return {
-    protocolVersion: PROTOCOL_VERSION,
-    input: "One JSON object per line. Every command requires id and action.",
-    actions: [
-      "help",
-      "start",
-      "prepare",
-      "status",
-      "tools",
-      "describe",
-      "call",
-      "export",
-      "end",
-    ],
-    examples: {
-      start: { id: "start-1", action: "start" },
-      describe: {
-        id: "describe-1",
-        action: "describe",
-        tools: ["get_document_info", "create_frame"],
-      },
-      call: {
-        id: "call-1",
-        action: "call",
-        tool: "get_document_info",
-        arguments: {},
-      },
-      export: {
-        id: "export-1",
-        action: "export",
-        nodeId: "1:2",
-        format: "PNG",
-        scale: 0.5,
-      },
-      end: { id: "end-1", action: "end" },
-    },
-  };
-}
-
-async function executeCommand(
-  session: RemoteFigmaSession,
-  command: RemoteCommand
-): Promise<unknown> {
-  switch (command.action) {
-    case "help":
-      return helpResult();
-    case "start":
-      return await session.start();
-    case "prepare":
-      return await session.prepare();
-    case "status":
-      return await session.status();
-    case "tools":
-      return (await session.tools()).map((tool) => ({
-        name: tool.name,
-        description: tool.description,
-        required: tool.inputSchema.required ?? [],
-        annotations: tool.annotations,
-      }));
-    case "describe":
-      return await session.describe(command.tools);
-    case "call":
-      return await session.call(command.tool, command.arguments);
-    case "export":
-      return await session.exportNode({
-        nodeId: command.nodeId,
-        format: command.format,
-        scale: command.scale,
-        outputPath: command.outputPath,
-      });
-    case "end":
-      return await session.end();
-  }
-}
-
 async function main(): Promise<void> {
   const entryPath = process.argv[1];
   const searchStart = entryPath ? dirname(resolve(entryPath)) : process.cwd();
   const root = findRepositoryRoot(searchStart);
   const session = new RemoteFigmaSession({ root });
-  let ended = false;
+  const broker = new RemoteCommandBroker({ session, writeResponse });
   let cleanupStarted = false;
 
   const cleanup = async (): Promise<void> => {
     if (cleanupStarted) return;
     cleanupStarted = true;
-    await session.end().catch((error) => {
+    await broker.drainAndClose().catch((error) => {
       process.stderr.write(
         `[remote-figma-client] cleanup failed: ${
           error instanceof Error ? error.message : String(error)
@@ -212,30 +134,17 @@ async function main(): Promise<void> {
       const fallbackId = extractRequestId(line);
       try {
         command = parseRemoteCommand(line);
-        const result = await executeCommand(session, command);
-        await writeResponse({
-          id: command.id,
-          ok: true,
-          action: command.action,
-          result,
-        });
-        if (command.action === "end") {
-          ended = true;
-          break;
-        }
+        await broker.accept(command);
+        if (command.action === "end") break;
       } catch (error) {
         await writeResponse(
-          errorResponse(
-            command?.id ?? fallbackId,
-            command?.action,
-            error
-          )
+          errorResponse(command?.id ?? fallbackId, command?.action, error)
         );
       }
     }
   } finally {
-    if (!ended) await cleanup();
     lines.close();
+    await cleanup();
   }
 }
 

@@ -140,6 +140,9 @@ export function createPluginHarness(options: HarnessOptions): PluginHarness {
         nodes.set(child.id, child);
       },
     };
+    if (type === "FRAME" || type === "RECTANGLE") {
+      node.cornerRadius = 0;
+    }
     nodes.set(node.id, node);
     return node;
   }

@@ -664,8 +664,6 @@
         // If it's a new command
         if (data.command) {
           try {
-            state.activeRequestId = data.id;
-
             // Send the command to the plugin code
             parent.postMessage(
               {
@@ -826,10 +824,10 @@
         // Show progress container if hidden
         progressContainer.classList.remove("hidden");
 
-        // Update progress bar
-        const progress = progressData.progress || 0;
-        progressBar.style.width = `${progress}%`;
-        progressPercentage.textContent = `${progress}%`;
+        // Update progress bar from the normalized 0-100 contract.
+        const progressPercent = progressData.progressPercent || 0;
+        progressBar.style.width = `${progressPercent}%`;
+        progressPercentage.textContent = `${progressPercent}%`;
 
         // Update message
         progressMessage.textContent =
@@ -863,7 +861,7 @@
           return;
         }
 
-        const requestId = state.activeRequestId || progressData.commandId;
+        const requestId = progressData.commandId;
         state.socket.send(
           JSON.stringify({
             id: requestId,

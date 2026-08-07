@@ -149,6 +149,191 @@ describe("managed Figma data connection", () => {
     expect(releaseCalls).toEqual([acquired.leaseId]);
   });
 
+  test("forwards progress callbacks and resets inactivity timeout until the final result", async () => {
+    const { relay, plugin, acquired } = await setupManagedRelay();
+    const connection = new FigmaConnection({
+      logger: { info() {}, warn() {}, error() {} },
+      commandTimeoutMs: 30,
+      progressTimeoutMs: 50,
+    });
+    cleanups.push(() => connection.disconnect());
+    await connection.connectManaged(
+      {
+        port: relay.server.port,
+        channel: acquired.channel,
+        leaseId: acquired.leaseId,
+      },
+      async () => undefined
+    );
+
+    const command = waitForJson(
+      plugin,
+      (value) => value.type === "broadcast" && value.message?.command === "get_document_info"
+    );
+    const progress: any[] = [];
+    const pending = connection.sendCommand(
+      "get_document_info",
+      {},
+      {
+        timeoutMs: 30,
+        onProgress: (event: any) => progress.push(event),
+      } as any
+    );
+    const request = await command;
+
+    await Bun.sleep(8);
+    plugin.send(
+      JSON.stringify({
+        id: request.message.id,
+        type: "progress_update",
+        channel,
+        message: {
+          id: request.message.id,
+          type: "progress_update",
+          data: {
+            progress: 1,
+            total: 2,
+            processedItems: 1,
+            totalItems: 2,
+            message: "half",
+          },
+        },
+      })
+    );
+    await Bun.sleep(20);
+    plugin.send(
+      JSON.stringify({
+        id: request.message.id,
+        type: "progress_update",
+        channel,
+        message: {
+          id: request.message.id,
+          type: "progress_update",
+          data: {
+            progress: 2,
+            total: 2,
+            processedItems: 2,
+            totalItems: 2,
+            message: "done",
+          },
+        },
+      })
+    );
+    await Bun.sleep(20);
+    plugin.send(
+      JSON.stringify({
+        type: "message",
+        channel,
+        message: { id: request.message.id, result: { ok: true } },
+      })
+    );
+
+    await expect(pending).resolves.toEqual({ ok: true });
+    expect(progress).toEqual([
+      expect.objectContaining({ progress: 1, processedItems: 1, totalItems: 2, message: "half" }),
+      expect.objectContaining({ progress: 2, processedItems: 2, totalItems: 2, message: "done" }),
+    ]);
+  });
+
+  test("ignores progress from an obsolete socket generation", () => {
+    const connection = new FigmaConnection({
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    const staleSocket = { readyState: WebSocket.CLOSED } as WebSocket;
+    const currentSocket = { readyState: WebSocket.OPEN } as WebSocket;
+    const internal = connection as any;
+    let progressCalled = false;
+    const timeout = setTimeout(() => undefined, 10_000);
+    timeout.unref?.();
+    internal.socket = currentSocket;
+    internal.pending.set("pending-progress", {
+      resolve() {},
+      reject() {},
+      onProgress() {
+        progressCalled = true;
+      },
+      timeout,
+    });
+
+    internal.handleMessage(
+      Buffer.from(
+        JSON.stringify({
+          id: "pending-progress",
+          type: "progress_update",
+          message: { id: "pending-progress", data: { progress: 1 } },
+        })
+      ),
+      staleSocket
+    );
+
+    expect(progressCalled).toBe(false);
+    clearTimeout(timeout);
+    internal.pending.clear();
+  });
+
+  test("uses an explicit operation id for the relay command and rejects duplicate in-flight ids", async () => {
+    const { relay, plugin, acquired } = await setupManagedRelay();
+    const connection = new FigmaConnection({
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    cleanups.push(() => connection.disconnect());
+    await connection.connectManaged(
+      {
+        port: relay.server.port,
+        channel: acquired.channel,
+        leaseId: acquired.leaseId,
+      },
+      async () => undefined
+    );
+
+    const firstCommand = waitForJson(
+      plugin,
+      (value) => value.type === "broadcast" && value.message?.command === "create_frame"
+    );
+    const pending = connection.sendCommand(
+      "create_frame",
+      { x: 0 },
+      { operationId: "req-123" }
+    );
+    const request = await firstCommand;
+    expect(request.message.id).toBe("req-123");
+    expect(request.message.params.commandId).toBe("req-123");
+
+    await expect(
+      connection.sendCommand(
+        "create_frame",
+        { x: 1 },
+        { operationId: "req-123" }
+      )
+    ).rejects.toThrow("already pending");
+
+    plugin.send(
+      JSON.stringify({
+        type: "message",
+        channel,
+        message: { id: "req-123", result: { ok: true } },
+      })
+    );
+    await expect(pending).resolves.toEqual({ ok: true });
+
+    const fallbackCommand = waitForJson(
+      plugin,
+      (value) => value.type === "broadcast" && value.message?.command === "get_document_info"
+    );
+    const fallbackPending = connection.sendCommand("get_document_info", {});
+    const fallback = await fallbackCommand;
+    expect(fallback.message.id).not.toBe("req-123");
+    expect(typeof fallback.message.id).toBe("string");
+    plugin.send(
+      JSON.stringify({
+        type: "message",
+        channel,
+        message: { id: fallback.message.id, result: { ok: true } },
+      })
+    );
+    await fallbackPending;
+  });
+
   test("rejects pending commands immediately when the plugin disconnects", async () => {
     const { relay, plugin, acquired } = await setupManagedRelay();
     const releaseCalls: string[] = [];

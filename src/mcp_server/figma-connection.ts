@@ -1,13 +1,29 @@
 import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
+import { normalizeRemoteOperationId } from "../remote-operation.js";
 import { MCP_WEBSOCKET_MAX_PAYLOAD_BYTES } from "./security-contract.js";
 
 type FigmaConnectionLogger = Pick<Console, "info" | "warn" | "error">;
+
+export interface FigmaCommandProgress {
+  progress: number;
+  total?: number;
+  message?: string;
+  processedItems?: number;
+  totalItems?: number;
+}
+
+export interface FigmaCommandOptions {
+  timeoutMs?: number;
+  onProgress?: (progress: FigmaCommandProgress) => void;
+  operationId?: string;
+}
 
 type PendingRequest = {
   resolve(value: unknown): void;
   reject(reason: unknown): void;
   timeout: ReturnType<typeof setTimeout>;
+  onProgress?: (progress: FigmaCommandProgress) => void;
 };
 
 export type ManagedConnectionLease = {
@@ -34,6 +50,27 @@ const defaultLogger: FigmaConnectionLogger = {
     process.stderr.write(`[ERROR] ${message}\n`);
   },
 };
+
+function normalizeProgress(value: unknown): FigmaCommandProgress | null {
+  if (!value || typeof value !== "object") return null;
+  const data = value as Record<string, unknown>;
+  if (typeof data.progress !== "number" || !Number.isFinite(data.progress)) {
+    return null;
+  }
+  return {
+    progress: data.progress,
+    ...(typeof data.total === "number" && Number.isFinite(data.total)
+      ? { total: data.total }
+      : {}),
+    ...(typeof data.message === "string" ? { message: data.message } : {}),
+    ...(typeof data.processedItems === "number" && Number.isFinite(data.processedItems)
+      ? { processedItems: data.processedItems }
+      : {}),
+    ...(typeof data.totalItems === "number" && Number.isFinite(data.totalItems)
+      ? { totalItems: data.totalItems }
+      : {}),
+  };
+}
 
 export class FigmaConnection {
   private readonly logger: FigmaConnectionLogger;
@@ -144,22 +181,33 @@ export class FigmaConnection {
   sendCommand(
     command: string,
     params: unknown = {},
-    timeoutMs = this.commandTimeoutMs
+    options: FigmaCommandOptions = {}
   ): Promise<unknown> {
     if (!this.isConnected() || !this.socket || !this.channel) {
       return Promise.reject(new Error("Figma connection is not connected."));
     }
-    const id = randomUUID();
+    const id = normalizeRemoteOperationId(options.operationId) ?? randomUUID();
+    if (this.pending.has(id)) {
+      return Promise.reject(
+        new Error(`Figma operation id is already pending: ${id}`)
+      );
+    }
     const commandParams =
       params && typeof params === "object" && !Array.isArray(params)
         ? { ...(params as Record<string, unknown>), commandId: id }
         : { commandId: id };
+    const timeoutMs = options.timeoutMs ?? this.commandTimeoutMs;
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         if (!this.pending.delete(id)) return;
         reject(new Error("Request to Figma timed out."));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timeout });
+      this.pending.set(id, {
+        resolve,
+        reject,
+        timeout,
+        onProgress: options.onProgress,
+      });
       this.socket!.send(
         JSON.stringify({
           id,
@@ -210,6 +258,18 @@ export class FigmaConnection {
         if (!this.pending.delete(requestId)) return;
         request.reject(new Error("Request to Figma timed out."));
       }, this.progressTimeoutMs);
+      const progress = normalizeProgress(envelope.message?.data);
+      if (progress && request.onProgress) {
+        try {
+          request.onProgress(progress);
+        } catch (error) {
+          this.logger.warn(
+            `Ignored Figma progress callback error: ${
+              error instanceof Error ? error.message : String(error)
+            }`
+          );
+        }
+      }
       return;
     }
 

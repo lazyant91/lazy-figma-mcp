@@ -5,9 +5,14 @@ import { join } from "node:path";
 import {
   RemoteFigmaSession,
   RemoteSessionError,
+  normalizeToolResult,
   type McpSessionAdapter,
 } from "../src/remote-client/session";
 import type { ToolDescriptor } from "../src/remote-client/protocol";
+import {
+  getMcpCallPolicy,
+  isReadOnlyTool,
+} from "../src/remote-client/operation-policy";
 
 const tempDirs: string[] = [];
 
@@ -26,8 +31,14 @@ class FakeAdapter implements McpSessionAdapter {
   connectCount = 0;
   closeCount = 0;
   closeResult = { childClosed: true, serverPid: 4321 };
-  calls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+  calls: Array<{
+    name: string;
+    arguments: Record<string, unknown>;
+    options?: any;
+  }> = [];
   events: string[] = [];
+  forcedResults = new Map<string, any>();
+  forcedErrors = new Map<string, Error>();
 
   readonly catalog: ToolDescriptor[] = [
     {
@@ -78,8 +89,15 @@ class FakeAdapter implements McpSessionAdapter {
     return this.catalog;
   }
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<any> {
-    this.calls.push({ name, arguments: args });
+  async callTool(
+    name: string,
+    args: Record<string, unknown>,
+    options?: any
+  ): Promise<any> {
+    this.calls.push({ name, arguments: args, options });
+    if (this.forcedErrors.has(name)) throw this.forcedErrors.get(name)!;
+    if (this.forcedResults.has(name)) return this.forcedResults.get(name);
+    options?.onProgress?.({ progress: 5, total: 10, message: "half" });
     if (name === "prepare_figma") {
       return textResult('{"status":"plugin_not_connected"}');
     }
@@ -116,6 +134,161 @@ class FakeAdapter implements McpSessionAdapter {
 }
 
 describe("Remote Figma MCP session", () => {
+  test("normalizes structured JSON once without duplicating it in text and content", () => {
+    const structured = { name: "Document", children: [{ id: "1:2" }] };
+    expect(
+      normalizeToolResult({
+        structuredContent: structured,
+        content: [
+          { type: "text", text: JSON.stringify(structured) },
+          {
+            type: "image",
+            data: Buffer.from("image-bytes").toString("base64"),
+            mimeType: "image/png",
+          },
+        ],
+      })
+    ).toEqual({
+      isError: false,
+      text: [],
+      data: structured,
+      nodeIds: [],
+      content: [
+        {
+          type: "image",
+          mimeType: "image/png",
+          byteLength: 11,
+          dataOmitted: true,
+        },
+      ],
+    });
+
+    expect(
+      normalizeToolResult({
+        content: [{ type: "text", text: '{"name":"Document"}' }],
+      })
+    ).toEqual({
+      isError: false,
+      text: [],
+      data: { name: "Document" },
+      nodeIds: [],
+      content: [],
+    });
+  });
+
+  test("retains human-readable creation text and its node ids", () => {
+    const result = normalizeToolResult(
+      textResult('Created frame "Card" with ID: 1:2. Use the ID as the parentId.')
+    );
+    expect(result.text).toEqual([
+      'Created frame "Card" with ID: 1:2. Use the ID as the parentId.',
+    ]);
+    expect(result.nodeIds).toEqual(["1:2"]);
+    expect(result.content).toEqual([
+      {
+        type: "text",
+        text: 'Created frame "Card" with ID: 1:2. Use the ID as the parentId.',
+      },
+    ]);
+  });
+
+  test("uses explicit standard, long-running, and export MCP call policies", () => {
+    expect(getMcpCallPolicy("create_frame", "tool")).toEqual({
+      timeoutMs: 40_000,
+      resetTimeoutOnProgress: false,
+    });
+    expect(getMcpCallPolicy("get_reactions", "tool")).toEqual({
+      timeoutMs: 60_000,
+      resetTimeoutOnProgress: true,
+      maxTotalTimeoutMs: 180_000,
+    });
+    expect(getMcpCallPolicy("export_node_as_image", "export")).toEqual({
+      timeoutMs: 120_000,
+      resetTimeoutOnProgress: false,
+    });
+  });
+
+  test("classifies reviewed reads conservatively and unknown tools as mutations", () => {
+    for (const name of [
+      "get_document_info",
+      "get_page_info",
+      "get_selection",
+      "read_my_design",
+      "get_node_info",
+      "get_nodes_info",
+      "get_styles",
+      "get_local_components",
+      "get_annotations",
+      "get_instance_overrides",
+      "scan_text_nodes",
+      "scan_nodes_by_types",
+      "get_reactions",
+      "get_relay_status",
+      "export_node_as_image",
+    ]) {
+      expect(isReadOnlyTool(name)).toBe(true);
+    }
+    expect(isReadOnlyTool("create_frame")).toBe(false);
+    expect(isReadOnlyTool("future_unknown_tool")).toBe(false);
+  });
+
+  test("classifies adapter rejection as transport error for reads and ambiguous completion for mutations", async () => {
+    const root = await mkdtemp(join(tmpdir(), "remote-figma-session-"));
+    tempDirs.push(root);
+    const adapter = new FakeAdapter();
+    const session = new RemoteFigmaSession({ root, adapterFactory: () => adapter });
+    await session.start();
+
+    adapter.forcedErrors.set("get_document_info", new Error("socket closed"));
+    await expect(session.call("get_document_info", {})).rejects.toMatchObject({
+      code: "transport_error",
+      details: expect.objectContaining({ tool: "get_document_info" }),
+    });
+    adapter.forcedErrors.delete("get_document_info");
+
+    adapter.forcedErrors.set("create_frame", new Error("request timed out"));
+    await expect(
+      session.call("create_frame", { x: 0, y: 0, width: 10, height: 10 })
+    ).rejects.toMatchObject({
+      code: "completion_unknown",
+      details: expect.objectContaining({ tool: "create_frame" }),
+    });
+  });
+
+  test("forwards MCP progress and promotes tool isError to a session error", async () => {
+    const root = await mkdtemp(join(tmpdir(), "remote-figma-session-"));
+    tempDirs.push(root);
+    const adapter = new FakeAdapter();
+    const session = new RemoteFigmaSession({ root, adapterFactory: () => adapter });
+    await session.start();
+
+    const progress: unknown[] = [];
+    await session.call("get_document_info", {}, {
+      onProgress: (event) => progress.push(event),
+      operationId: "req-123",
+    });
+    expect(progress).toEqual([{ progress: 5, total: 10, message: "half" }]);
+    expect(adapter.calls.at(-1)?.options).toMatchObject({
+      operationId: "req-123",
+      policy: {
+        timeoutMs: 40_000,
+        resetTimeoutOnProgress: false,
+      },
+    });
+
+    adapter.forcedResults.set(
+      "create_frame",
+      textResult("Error creating frame", true)
+    );
+    await expect(
+      session.call(
+        "create_frame",
+        { x: 0, y: 0, width: 100, height: 50 },
+        {}
+      )
+    ).rejects.toMatchObject({ code: "tool_error" });
+  });
+
   test("starts once, caches tools, and preserves non-ready prepare status", async () => {
     const root = await mkdtemp(join(tmpdir(), "remote-figma-session-"));
     tempDirs.push(root);
